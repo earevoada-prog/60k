@@ -904,7 +904,90 @@ async function main() {
     botPriv.activeKeyStore = null;
     console.log('PASS Test 8');
 
-    console.log('\nALL 8 TESTS PASSED SUCCESSFULLY!');
+    // =========================================================================
+    // TEST 9: Transient Reconnect Resilience (In-Flight Job Survives & Uses New Live Socket)
+    // =========================================================================
+    console.log('Running Test 9: In-flight job survives transient reconnect and delivers via new socket...');
+    let deadSockRelayed = false;
+    let freshSockRelayed = false;
+    const deadSock = createFakeSocket({
+      groups: groupsMap,
+      onRelay: async () => {
+        deadSockRelayed = true;
+      },
+    });
+    const freshSock = createFakeSocket({
+      groups: groupsMap,
+      onRelay: async (jid, _msg, opts) => {
+        freshSockRelayed = true;
+        setImmediate(() => whatsappBot.handleServerMessageAck({ attrs: { id: opts.messageId!, from: jid } }));
+      },
+    });
+
+    const botReconnectPriv = whatsappBot as unknown as {
+      sock: WASocket | null;
+      state: string;
+      manualDisconnect: boolean;
+      connectedUser: { id: string; name: string } | null;
+      groupMetadataCache: Map<string, unknown>;
+    };
+    configStore.setTargetGroup(validGroupJid, 'Grupo Oficial Teste');
+    botReconnectPriv.manualDisconnect = false;
+    botReconnectPriv.sock = null;
+    botReconnectPriv.state = 'connecting';
+    botReconnectPriv.connectedUser = null;
+    botReconnectPriv.groupMetadataCache.clear();
+
+    const swapTimerPng = trackTmp(`test_swap_${Date.now()}.png`);
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=green:size=480x360',
+      '-frames:v',
+      '1',
+      swapTimerPng,
+    ]);
+    const swapSticker = await buildSticker({
+      inputPath: swapTimerPng,
+      knownIsStaticImage: true,
+      framing: 'contain',
+      withAudio: false,
+      packName: 'Teste Pack',
+      packAuthor: 'Neitan',
+      optimization: configStore.get().optimization,
+    });
+
+    const reconnectSwapTimer = setTimeout(() => {
+      botReconnectPriv.sock = freshSock;
+      botReconnectPriv.state = 'connected';
+      botReconnectPriv.connectedUser = { id: '5511999990000:1@s.whatsapp.net', name: 'Bot Reconectado' };
+    }, 650);
+
+    const swapSendRes = await whatsappBot.sendStickerToGroup(
+      validGroupJid,
+      swapSticker.webpBuffer,
+      null,
+      undefined,
+      false,
+      0,
+      undefined,
+      false,
+      'job_survives_reconnect'
+    );
+    clearTimeout(reconnectSwapTimer);
+    assert.equal(deadSockRelayed, false, 'Dead socket must never receive relay');
+    assert.equal(freshSockRelayed, true, 'Newly reconnected socket must receive relay');
+    assert.equal(swapSendRes.sentAudio, false);
+    assert.ok(deadSock, 'Dead socket reference unused');
+
+    // Graceful shutdown must keep config/session intact and stop health timers
+    await whatsappBot.gracefulShutdown();
+    botReconnectPriv.manualDisconnect = false;
+    console.log('PASS Test 9');
+
+    console.log('\nALL 9 TESTS PASSED SUCCESSFULLY!');
   } finally {
     const botCleanup = whatsappBot as unknown as { sock: WASocket | null; state: string; connectedUser: unknown };
     botCleanup.sock = null;

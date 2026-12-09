@@ -635,6 +635,7 @@ class WhatsAppBotManager extends EventEmitter {
   private connectedUser: { id: string; name: string } | null = null;
   private lastDisconnectReason: string | null = null;
   private reconnectAttempts = 0;
+  private consecutiveReplacedCount = 0;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private healthInterval: NodeJS.Timeout | null = null;
   private healthStartTimer: NodeJS.Timeout | null = null;
@@ -1549,18 +1550,40 @@ class WhatsAppBotManager extends EventEmitter {
   }
 
   private scheduleReconnect(delayMs: number): void {
+    if (this.manualDisconnect) return;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
     this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
       if (this.manualDisconnect) return;
       if (this.isStarting) {
-        this.scheduleReconnect(250);
+        this.scheduleReconnect(300);
         return;
       }
-      this.connect().catch(() => {});
+      this.connectInternal(undefined, true).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err || 'Erro desconhecido');
+        console.error('[whatsappBot] Erro na reconexão automática:', err);
+        this.addLog('warn', `Falha ao tentar reconectar ao WhatsApp: ${msg}`);
+        if (!this.manualDisconnect && this.hasSavedSession() && !this.reconnectTimer) {
+          this.reconnectAttempts += 1;
+          const retryDelayMs = Math.min(
+            30000,
+            3000 * Math.pow(2, Math.min(this.reconnectAttempts - 1, 3))
+          );
+          this.state = 'connecting';
+          this.connectionQuality = 'instavel';
+          this.emit('update', this.getSnapshot());
+          this.scheduleReconnect(retryDelayMs);
+        } else if (!this.manualDisconnect && !this.hasSavedSession()) {
+          this.state = 'disconnected';
+          this.connectionQuality = 'offline';
+          this.emit('update', this.getSnapshot());
+        }
+      });
     }, delayMs);
+    this.reconnectTimer.unref?.();
   }
 
   private async resolveWaVersion(): Promise<[number, number, number]> {
@@ -1729,10 +1752,36 @@ class WhatsAppBotManager extends EventEmitter {
     };
   }
 
+  private async waitForLiveSocket(timeoutMs = 18000, signal?: AbortSignal): Promise<WASocket> {
+    throwIfJobAborted(signal);
+    if (this.sock && this.state === 'connected') {
+      return this.sock;
+    }
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (this.manualDisconnect) break;
+      if ((this.state as ConnectionState) !== 'connecting' && !this.reconnectTimer && !this.isStarting) {
+        break;
+      }
+      await this.sleepAbortable(250, signal);
+      if (this.sock && (this.state as ConnectionState) === 'connected') {
+        return this.sock;
+      }
+    }
+    throw new Error('WhatsApp não está conectado.');
+  }
+
   async connect(pairingPhoneNumber?: string): Promise<void> {
+    return this.connectInternal(pairingPhoneNumber, false);
+  }
+
+  private async connectInternal(pairingPhoneNumber?: string, isAutoReconnect = false): Promise<void> {
     if (this.isStarting) return;
     this.isStarting = true;
     this.manualDisconnect = false;
+    if (!isAutoReconnect) {
+      this.consecutiveReplacedCount = 0;
+    }
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -1782,14 +1831,21 @@ class WhatsAppBotManager extends EventEmitter {
       this.connectionQuality = this.reconnectAttempts > 0 ? 'instavel' : 'offline';
       this.qrDataUrl = null;
       this.pairingCode = null;
-      this.lastDisconnectReason = null;
+      if (!isAutoReconnect) {
+        this.lastDisconnectReason = null;
+      }
       this.emit('update', this.getSnapshot());
 
       const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
       const fastKeyStore = createFastSignalKeyStore(authState.keys);
       this.activeKeyStore = fastKeyStore;
       const version = await this.resolveWaVersion();
-      if (this.manualDisconnect) return;
+      if (this.manualDisconnect) {
+        this.state = 'disconnected';
+        this.connectionQuality = 'offline';
+        this.emit('update', this.getSnapshot());
+        return;
+      }
 
       const usePairingCode = Boolean(
         cleanPairingDigits.length >= 10 && !isCredsAuthenticated(authState.creds)
@@ -1806,14 +1862,17 @@ class WhatsAppBotManager extends EventEmitter {
         browser: Browsers.ubuntu('Chrome'),
         printQRInTerminal: false,
         syncFullHistory: false,
+        // Keep lightweight bootstrap + LID-PN mapping syncs while blocking multi-MB RECENT/FULL/ON_DEMAND history downloads
         shouldSyncHistoryMessage: ({ syncType }) =>
-          syncType !== proto.HistorySync.HistorySyncType.FULL,
+          syncType !== proto.HistorySync.HistorySyncType.FULL &&
+          syncType !== proto.HistorySync.HistorySyncType.RECENT &&
+          syncType !== proto.HistorySync.HistorySyncType.ON_DEMAND,
         fireInitQueries: true,
         markOnlineOnConnect: false,
         generateHighQualityLinkPreview: false,
         defaultQueryTimeoutMs: 45000,
         connectTimeoutMs: 45000,
-        keepAliveIntervalMs: 25000,
+        keepAliveIntervalMs: 35000,
         retryRequestDelayMs: 2000,
         userDevicesCache: this.userDevicesCache,
         cachedGroupMetadata: (jid) => this.getCachedGroupMetadata(jid),
@@ -1865,10 +1924,16 @@ class WhatsAppBotManager extends EventEmitter {
       });
 
       sock.ev.on('creds.update', async () => {
+        if (this.sock !== sock) return;
         this.pendingCredsSave = this.pendingCredsSave
           .then(() => saveCreds())
-          .catch(() => {});
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : String(err || 'erro');
+            console.error('[whatsappBot] Erro ao salvar creds.json:', err);
+            this.addLog('error', `Falha ao salvar credenciais da sessão WhatsApp: ${msg}`);
+          });
         await this.pendingCredsSave;
+        if (this.sock !== sock) return;
         const now = Date.now();
         if (this.state === 'connected' && now - this.lastCredsBumpAt > 15000) {
           this.lastCredsBumpAt = now;
@@ -1923,6 +1988,7 @@ class WhatsAppBotManager extends EventEmitter {
               margin: 2,
               color: { dark: '#0F172A', light: '#FFFFFF' },
             });
+            if (this.sock !== sock) return;
             this.addLog('info', 'Novo QR Code gerado. Escaneie no WhatsApp > Aparelhos conectados.');
             this.emit('update', this.getSnapshot());
             markPromptReady();
@@ -1936,6 +2002,7 @@ class WhatsAppBotManager extends EventEmitter {
           this.qrDataUrl = null;
           this.pairingCode = null;
           this.reconnectAttempts = 0;
+          this.consecutiveReplacedCount = 0;
           this.lastDisconnectReason = null;
           this.sessionVersion += 1;
           this.connectedUser = {
@@ -1962,8 +2029,13 @@ class WhatsAppBotManager extends EventEmitter {
         if (connection === 'close') {
           this.stopHealthMonitor();
           this.userDevicesCache.resetMisses();
+          this.sock = null;
           this.rejectAllPendingAcks('Conexão com o WhatsApp foi encerrada durante o envio.');
-          const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } })?.output?.statusCode;
+          const disconnectErr = lastDisconnect?.error as
+            | { message?: string; output?: { statusCode?: number } }
+            | undefined;
+          const statusCode = disconnectErr?.output?.statusCode;
+          const disconnectMsg = disconnectErr?.message || '';
           const loggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
           const restartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
           const connectionReplaced =
@@ -1975,12 +2047,14 @@ class WhatsAppBotManager extends EventEmitter {
           this.socketLatencyMs = null;
           this.qrDataUrl = null;
           this.pairingCode = null;
-          this.failAbandonedQueueJobs('Conexão com o WhatsApp encerrada durante o processamento.');
 
           if (this.manualDisconnect) {
             this.state = 'disconnected';
             this.connectionQuality = 'offline';
+            this.consecutiveReplacedCount = 0;
             this.lastDisconnectReason = 'Desconectado pelo painel.';
+            this.failAbandonedQueueJobs(this.lastDisconnectReason);
+            await this.flushAuthKeys();
             this.emit('update', this.getSnapshot());
             markPromptReady();
             return;
@@ -1990,10 +2064,12 @@ class WhatsAppBotManager extends EventEmitter {
             this.state = 'disconnected';
             this.connectionQuality = 'offline';
             this.reconnectAttempts = 0;
+            this.consecutiveReplacedCount = 0;
             this.lastDisconnectReason = multideviceMismatch
               ? 'Sessão incompatível com multidevice (411). Gere um novo QR Code.'
               : 'Sessão desconectada no celular (Logged Out). Escaneie novamente.';
-            this.addLog('warn', 'Sessão encerrada no aparelho. Limpando credenciais antigas.');
+            this.addLog('warn', `Sessão encerrada (${statusCode || '401'}${disconnectMsg ? `: ${disconnectMsg}` : ''}). Limpando credenciais antigas.`);
+            this.failAbandonedQueueJobs(this.lastDisconnectReason);
             this.wipeAuthFiles();
             this.emit('update', this.getSnapshot());
             markPromptReady();
@@ -2001,13 +2077,26 @@ class WhatsAppBotManager extends EventEmitter {
           }
 
           if (connectionReplaced) {
+            this.consecutiveReplacedCount += 1;
+            await this.flushAuthKeys();
+            if (this.consecutiveReplacedCount === 1 && isCredsAuthenticated(authState.creds)) {
+              this.state = 'connecting';
+              this.connectionQuality = 'instavel';
+              this.lastDisconnectReason =
+                'Conflito temporário de sessão (440). Aguardando 7s para retomar automaticamente...';
+              this.addLog('warn', this.lastDisconnectReason);
+              this.emit('update', this.getSnapshot());
+              markPromptReady();
+              this.scheduleReconnect(6500);
+              return;
+            }
             this.state = 'disconnected';
             this.connectionQuality = 'offline';
             this.reconnectAttempts = 0;
             this.lastDisconnectReason =
               'Conexão substituída por outro acesso ou sessão ativa (440). Clique em Conectar para retomar ou gere novo QR.';
             this.addLog('warn', this.lastDisconnectReason);
-            await this.flushAuthKeys();
+            this.failAbandonedQueueJobs(this.lastDisconnectReason);
             this.emit('update', this.getSnapshot());
             markPromptReady();
             return;
@@ -2030,8 +2119,9 @@ class WhatsAppBotManager extends EventEmitter {
           if (!isCredsAuthenticated(authState.creds)) {
             this.state = 'disconnected';
             this.connectionQuality = 'offline';
-            this.lastDisconnectReason = `Falha na conexão inicial (código ${statusCode ?? 'rede'}). Tente gerar novamente.`;
+            this.lastDisconnectReason = `Falha na conexão inicial (código ${statusCode ?? 'rede'}${disconnectMsg ? `: ${disconnectMsg}` : ''}). Tente gerar novamente.`;
             this.addLog('warn', this.lastDisconnectReason);
+            this.failAbandonedQueueJobs(this.lastDisconnectReason);
             this.emit('update', this.getSnapshot());
             markPromptReady();
             return;
@@ -2041,8 +2131,9 @@ class WhatsAppBotManager extends EventEmitter {
           const delayMs = Math.min(30000, 3000 * Math.pow(2, Math.min(this.reconnectAttempts - 1, 3)));
           this.state = 'connecting';
           this.connectionQuality = 'instavel';
-          this.lastDisconnectReason = `Conexão interrompida (código ${statusCode ?? 'rede'}). Reconectando em ${Math.round(delayMs / 1000)}s...`;
+          this.lastDisconnectReason = `Conexão interrompida (código ${statusCode ?? 'rede'}${disconnectMsg ? ` · ${disconnectMsg}` : ''}). Reconectando em ${Math.round(delayMs / 1000)}s...`;
           this.addLog('warn', this.lastDisconnectReason);
+          await this.flushAuthKeys();
           this.emit('update', this.getSnapshot());
           markPromptReady();
 
@@ -2051,12 +2142,14 @@ class WhatsAppBotManager extends EventEmitter {
       });
 
       sock.ev.on('groups.upsert', (groups) => {
+        if (this.sock !== sock) return;
         for (const meta of groups) {
           this.setCachedGroupMetadata(meta);
         }
       });
 
       sock.ev.on('groups.update', (updates) => {
+        if (this.sock !== sock) return;
         for (const upd of updates) {
           if (!upd.id) continue;
           const existing = this.groupMetadataCache.get(upd.id);
@@ -2067,6 +2160,7 @@ class WhatsAppBotManager extends EventEmitter {
       });
 
       sock.ev.on('group-participants.update', async (ev) => {
+        if (this.sock !== sock) return;
         try {
           // Keep cached group participant list fresh in RAM without re-fetching 1k+ members
           const cachedMeta = this.groupMetadataCache.get(ev.id)?.data;
@@ -2128,6 +2222,7 @@ class WhatsAppBotManager extends EventEmitter {
       });
 
       sock.ev.on('messages.upsert', async ({ messages, type }) => {
+        if (this.sock !== sock) return;
         if (type !== 'notify') return;
         for (const msg of messages) {
           this.handleIncomingMessage(sock, msg).catch((err) => {
@@ -2139,6 +2234,32 @@ class WhatsAppBotManager extends EventEmitter {
         initialPromptReady,
         new Promise<void>((resolve) => setTimeout(resolve, 6500)),
       ]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || 'Erro ao iniciar conexão WhatsApp');
+      console.error('[whatsappBot] Falha ao iniciar conexão:', err);
+      await this.closeActiveSocket().catch(() => {});
+      if (!this.manualDisconnect && (isAutoReconnect || this.hasSavedSession())) {
+        this.reconnectAttempts += 1;
+        const delayMs = Math.min(30000, 3000 * Math.pow(2, Math.min(this.reconnectAttempts - 1, 3)));
+        this.state = 'connecting';
+        this.connectionQuality = 'instavel';
+        this.lastDisconnectReason = `Falha ao conectar (${msg}). Tentando novamente em ${Math.round(delayMs / 1000)}s...`;
+        this.addLog('warn', this.lastDisconnectReason);
+        this.emit('update', this.getSnapshot());
+        markPromptReady();
+        this.scheduleReconnect(delayMs);
+        if (!isAutoReconnect) {
+          throw err;
+        }
+      } else {
+        this.state = 'disconnected';
+        this.connectionQuality = 'offline';
+        this.lastDisconnectReason = msg;
+        this.addLog('error', `Erro ao conectar no WhatsApp: ${msg}`);
+        this.emit('update', this.getSnapshot());
+        markPromptReady();
+        throw err;
+      }
     } finally {
       this.activeConnectResolver = null;
       this.isStarting = false;
@@ -2398,8 +2519,21 @@ class WhatsAppBotManager extends EventEmitter {
     }
   }
 
+  async gracefulShutdown(): Promise<void> {
+    this.manualDisconnect = true;
+    this.clearPrivateTimers();
+    this.stopHealthMonitor();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    await this.closeActiveSocket();
+  }
+
   async disconnect(): Promise<void> {
     this.manualDisconnect = true;
+    this.consecutiveReplacedCount = 0;
+    this.reconnectAttempts = 0;
     this.clearPrivateTimers();
     this.rejectAllPendingAcks('Bot desconectado pelo painel.');
     if (this.activeConnectResolver) {
@@ -2429,6 +2563,8 @@ class WhatsAppBotManager extends EventEmitter {
 
   async logout(): Promise<void> {
     this.manualDisconnect = true;
+    this.consecutiveReplacedCount = 0;
+    this.reconnectAttempts = 0;
     this.clearPrivateTimers();
     this.rejectAllPendingAcks('Logout realizado pelo painel.');
     if (this.activeConnectResolver) {
@@ -2578,6 +2714,7 @@ class WhatsAppBotManager extends EventEmitter {
         if (!msgId || !waMessage.message) {
           throw new Error('Mensagem de figurinha inválida para envio no grupo.');
         }
+        const liveSock = await this.waitForLiveSocket(18000, signal);
         this.rememberMessage({
           key: waMessage.key,
           message: waMessage.message,
@@ -2588,7 +2725,7 @@ class WhatsAppBotManager extends EventEmitter {
         try {
           await Promise.race([
             (async () => {
-              await this.sock!.relayMessage(jid, waMessage.message!, {
+              await liveSock.relayMessage(jid, waMessage.message!, {
                 messageId: msgId,
                 useCachedGroupMetadata: !freshMode,
                 useUserDevicesCache: !freshMode,
@@ -2627,12 +2764,15 @@ class WhatsAppBotManager extends EventEmitter {
         this.recentSentOutputHashes.delete(outputDedupKey);
 
         const errMsg = (err as Error)?.message || '';
+        const canRecoverLiveSock = Boolean(
+          (this.state === 'connected' && this.sock) ||
+            (this.state === 'connecting' && !this.manualDisconnect)
+        );
         const shouldRetryWithGroupFilter =
           !signal?.aborted &&
-          this.state === 'connected' &&
-          Boolean(this.sock) &&
+          canRecoverLiveSock &&
           isRetryableJobError(err) &&
-          /Unexpected end of JSON|AuthFileCorruptError|sender-key|erro 479|ACK do servidor|Tempo limite|All encryptions failed|Failed to encrypt|Bad MAC|SessionError|Timed Out/i.test(
+          /Unexpected end of JSON|AuthFileCorruptError|sender-key|erro 479|ACK do servidor|Tempo limite|All encryptions failed|Failed to encrypt|Bad MAC|SessionError|Timed Out|não está conectado|Conexão com o WhatsApp foi encerrada/i.test(
             errMsg
           );
 
@@ -2642,13 +2782,14 @@ class WhatsAppBotManager extends EventEmitter {
 
         this.addLog(
           'warn',
-          `Entrega no grupo falhou (${errMsg}); renovando chaves de grupo e dispositivos antes de reenviar.`,
+          `Entrega no grupo falhou (${errMsg}); aguardando socket e renovando chaves antes de reenviar.`,
           initialMeta.subject || jid
         );
 
+        const recoveredSock = await this.waitForLiveSocket(18000, signal);
         // Strict group filter re-check + cache/sender-key purge before retry
         await this.clearGroupDeliveryCaches(jid, initialMeta);
-        const verified = await this.verifyTargetGroupAccess(this.sock!, jid, true);
+        const verified = await this.verifyTargetGroupAccess(recoveredSock, jid, true);
         await this.clearGroupDeliveryCaches(jid, verified.meta);
 
         const retryMsg = buildMessage();
@@ -2673,17 +2814,7 @@ class WhatsAppBotManager extends EventEmitter {
     jobId?: string,
     onBeforeRelay?: () => void
   ): Promise<{ sentAudio: boolean }> {
-    throwIfJobAborted(signal);
-    if ((!this.sock || this.state !== 'connected') && this.state === 'connecting') {
-      const deadline = Date.now() + 4000;
-      while ((this.state as ConnectionState) === 'connecting' && Date.now() < deadline) {
-        await this.sleepAbortable(250, signal);
-        if (this.sock && (this.state as ConnectionState) === 'connected') break;
-      }
-    }
-    if (!this.sock || this.state !== 'connected') {
-      throw new Error('WhatsApp não está conectado.');
-    }
+    const activeSock = await this.waitForLiveSocket(18000, signal);
     if (
       requireAudio &&
       (!audioBuffer ||
@@ -2695,7 +2826,7 @@ class WhatsAppBotManager extends EventEmitter {
     }
 
     // Strict pre-send group verification filter (confirms bot is in group and permitted to send)
-    const { meta: verifiedGroupMeta } = await this.verifyTargetGroupAccess(this.sock, jid);
+    const { meta: verifiedGroupMeta } = await this.verifyTargetGroupAccess(activeSock, jid);
     const ephemeralExpiration = verifiedGroupMeta.ephemeralDuration || undefined;
 
     const webpHash = crypto.createHash('sha256').update(webpBuffer).digest('hex').slice(0, 24);
@@ -2727,15 +2858,20 @@ class WhatsAppBotManager extends EventEmitter {
       const audioSeconds = Math.max(1, Math.min(10, Math.round(durationSec || 3)));
       const [stickerMedia, audioMedia] = await Promise.all([
         this.prepareMediaWithRetry(
-          () => prepareWAMessageMedia({ sticker: webpBuffer }, { upload: this.sock!.waUploadToServer }),
+          async () => {
+            const s = await this.waitForLiveSocket(18000, signal);
+            return prepareWAMessageMedia({ sticker: webpBuffer }, { upload: s.waUploadToServer });
+          },
           signal
         ),
         this.prepareMediaWithRetry(
-          () =>
-            prepareWAMessageMedia(
+          async () => {
+            const s = await this.waitForLiveSocket(18000, signal);
+            return prepareWAMessageMedia(
               { audio: audioBuffer, mimetype: 'audio/ogg; codecs=opus', seconds: audioSeconds, ptt: false },
-              { upload: this.sock!.waUploadToServer }
-            ),
+              { upload: s.waUploadToServer }
+            );
+          },
           signal
         ),
       ]);
@@ -2769,7 +2905,7 @@ class WhatsAppBotManager extends EventEmitter {
           jid,
           { stickerMessage: stickerMedia.stickerMessage! },
           {
-            userJid: this.sock?.user?.id || jid,
+            userJid: this.sock?.user?.id || activeSock.user?.id || jid,
             quoted: quotedMsg,
             ephemeralExpiration,
           }
@@ -2794,7 +2930,10 @@ class WhatsAppBotManager extends EventEmitter {
     }
 
     const prepared = await this.prepareMediaWithRetry(
-      () => prepareWAMessageMedia({ sticker: webpBuffer }, { upload: this.sock!.waUploadToServer }),
+      async () => {
+        const s = await this.waitForLiveSocket(18000, signal);
+        return prepareWAMessageMedia({ sticker: webpBuffer }, { upload: s.waUploadToServer });
+      },
       signal
     );
     throwIfJobAborted(signal);
@@ -2811,7 +2950,7 @@ class WhatsAppBotManager extends EventEmitter {
         jid,
         { stickerMessage: prepared.stickerMessage! },
         {
-          userJid: this.sock?.user?.id || jid,
+          userJid: this.sock?.user?.id || activeSock.user?.id || jid,
           quoted: quotedMsg,
           ephemeralExpiration,
         }
@@ -3527,15 +3666,16 @@ class WhatsAppBotManager extends EventEmitter {
         );
         if (nextJob.msg) {
           const quotedMsg = nextJob.msg;
+          const replySock = this.sock && this.state === 'connected' ? this.sock : nextJob.sock;
           await this.withGroupSendLock(nextJob.groupJid, async () => {
-            await nextJob.sock
+            await replySock
               .sendMessage(
                 nextJob.groupJid,
                 { react: { text: '❌', key: quotedMsg.key } },
                 { useCachedGroupMetadata: true }
               )
               .catch(() => {});
-            await nextJob.sock
+            await replySock
               .sendMessage(
                 nextJob.groupJid,
                 { text: `Não foi possível concluir o pedido: ${reason}` },
@@ -3605,7 +3745,9 @@ class WhatsAppBotManager extends EventEmitter {
             !job.localMimeType.includes('webp')
         );
       } else if (job.mediaMsg) {
-        const buf = await downloadWhatsAppMediaWithRetry(job.sock, job.mediaMsg, signal);
+        const liveSock = await this.waitForLiveSocket(18000, signal);
+        job.sock = liveSock;
+        const buf = await downloadWhatsAppMediaWithRetry(liveSock, job.mediaMsg, signal);
         if (!buf || buf.length === 0) {
           throw new Error('A mídia do WhatsApp veio vazia.');
         }
@@ -3709,7 +3851,8 @@ class WhatsAppBotManager extends EventEmitter {
       this.emit('update', this.getSnapshot());
 
       if (job.msg) {
-        this.sendGroupReaction(job.sock, job.groupJid, job.msg.key, '✅');
+        const reactionSock = this.sock && this.state === 'connected' ? this.sock : job.sock;
+        this.sendGroupReaction(reactionSock, job.groupJid, job.msg.key, '✅');
       }
       this.addLog(
         'success',

@@ -579,10 +579,27 @@ export async function createExpressApp(options?: { enableVite?: boolean }) {
     }
   }
 
+  httpServer.keepAliveTimeout = 65000;
+  httpServer.headersTimeout = 66000;
+
   return { app, httpServer };
 }
 
 async function bootstrap() {
+  process.on('unhandledRejection', (reason) => {
+    const msg = reason instanceof Error ? reason.message : String(reason || 'Erro assíncrono');
+    console.error('[server] unhandledRejection:', reason);
+    whatsappBot.addLog('warn', `Aviso interno recuperado: ${msg.slice(0, 140)}`);
+  });
+
+  process.on('uncaughtException', (err: NodeJS.ErrnoException) => {
+    console.error('[server] uncaughtException:', err);
+    if (err.code === 'EADDRINUSE' || err.code === 'EACCES') {
+      process.exit(1);
+    }
+    whatsappBot.addLog('error', `Exceção recuperada no servidor: ${err.message.slice(0, 140)}`);
+  });
+
   const { httpServer } = await createExpressApp({ enableVite: true });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
@@ -604,7 +621,7 @@ async function bootstrap() {
   });
 
   const handleShutdown = () => {
-    whatsappBot.flushAuthKeys().finally(() => process.exit(0));
+    whatsappBot.gracefulShutdown().finally(() => process.exit(0));
   };
   process.once('SIGINT', handleShutdown);
   process.once('SIGTERM', handleShutdown);

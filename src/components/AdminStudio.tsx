@@ -13,7 +13,7 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import { exportSessionBackup, updateBotConfig } from '../api';
+import { exportSessionBackup, restoreSessionBackup, updateBotConfig } from '../api';
 import type { DashboardState } from '../types';
 import { CommandsTab } from './CommandsTab';
 import {
@@ -58,6 +58,41 @@ export default function AdminStudio({
   onStateUpdate,
 }: AdminStudioProps) {
   const lastBackedUpVersionRef = useRef<number>(-1);
+  const autoRestoreAttemptedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (autoRestoreAttemptedRef.current) return;
+    if (
+      adminData.bot.connectionState === 'disconnected' &&
+      !adminData.bot.hasSavedSession &&
+      !adminData.bot.lastDisconnectReason
+    ) {
+      let manualLogout = false;
+      let savedSessionB64 = '';
+      try {
+        manualLogout = localStorage.getItem(WA_MANUAL_LOGOUT_KEY) === '1';
+        const raw = localStorage.getItem(WA_BROWSER_SESSION_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as BrowserSavedSession;
+          savedSessionB64 = parsed?.sessionB64 || '';
+        }
+      } catch {
+        // Ignore storage read errors
+      }
+      if (!manualLogout && savedSessionB64) {
+        autoRestoreAttemptedRef.current = true;
+        restoreSessionBackup(adminToken, savedSessionB64)
+          .then((next) => onStateUpdate(next))
+          .catch(() => {});
+      }
+    }
+  }, [
+    adminToken,
+    adminData.bot.connectionState,
+    adminData.bot.hasSavedSession,
+    adminData.bot.lastDisconnectReason,
+    onStateUpdate,
+  ]);
 
   useEffect(() => {
     const version = adminData.bot.sessionVersion ?? 0;
