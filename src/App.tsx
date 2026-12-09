@@ -15,7 +15,7 @@ const INITIAL_PUBLIC_STATE: PublicDashboardState = {
   botOnline: false,
   groupConfigured: false,
   groupName: 'Grupo de Figurinhas',
-  groupInviteLink: '',
+  groupInviteLink: 'https://chat.whatsapp.com/EvcrLt6kWm5CeGweZpIQKP?s=cl&p=i&iam=2',
   maintenanceMode: false,
   maintenanceMessage: 'O sistema entrará em atualização em instantes. Novos pedidos estão pausados temporariamente.',
   maxQueueSize: 15,

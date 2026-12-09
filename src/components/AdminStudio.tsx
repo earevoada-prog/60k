@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeft,
   Cpu,
   LogOut,
@@ -22,15 +23,17 @@ import {
   WA_MANUAL_LOGOUT_KEY,
   type BrowserSavedSession,
 } from './ConnectionTab';
+import { ErrorsTab } from './ErrorsTab';
 import { GroupsWelcomeTab } from './GroupsWelcomeTab';
 import { RenderOptTab } from './RenderOptTab';
 
-export type AdminTabId = 'connection' | 'groups' | 'commands' | 'render';
+export type AdminTabId = 'connection' | 'groups' | 'commands' | 'errors' | 'render';
 
 const NAV_ITEMS: Array<{ id: AdminTabId; label: string; icon: typeof QrCode }> = [
   { id: 'connection', label: 'Conexão e Fila', icon: QrCode },
   { id: 'groups', label: 'Site, Grupo e Privado', icon: Users },
   { id: 'commands', label: 'Comandos e Senha', icon: Terminal },
+  { id: 'errors', label: 'Erros', icon: AlertTriangle },
   { id: 'render', label: 'Anti-Ban e Render 24/7', icon: Cpu },
 ];
 
@@ -148,6 +151,7 @@ export default function AdminStudio({
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
+            const errorCount = item.id === 'errors' ? (adminData.errors?.length || 0) : 0;
             return (
               <button
                 key={item.id}
@@ -161,6 +165,11 @@ export default function AdminStudio({
               >
                 <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-blue-400' : 'text-zinc-500'}`} />
                 <span className="truncate">{item.label}</span>
+                {errorCount > 0 && (
+                  <span className="ml-auto font-mono tabular-nums text-[11px] text-amber-300">
+                    {errorCount}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -244,18 +253,24 @@ export default function AdminStudio({
         <div className="lg:hidden bg-[#121318] border-b border-zinc-800 px-4 py-2 overflow-x-auto flex items-center gap-1.5">
           {NAV_ITEMS.map((item) => {
             const active = activeTab === item.id;
+            const errorCount = item.id === 'errors' ? (adminData.errors?.length || 0) : 0;
             return (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => onSelectTab(item.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 transition-colors ${
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 transition-colors ${
                   active
                     ? 'bg-blue-600 text-white'
                     : 'bg-[#09090B] border border-zinc-800 text-zinc-400 hover:text-zinc-200'
                 }`}
               >
-                {item.label}
+                <span>{item.label}</span>
+                {errorCount > 0 && (
+                  <span className={`font-mono tabular-nums text-[11px] ${active ? 'text-blue-100' : 'text-amber-300'}`}>
+                    {errorCount}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -339,6 +354,13 @@ export default function AdminStudio({
           )}
           {activeTab === 'commands' && (
             <CommandsTab
+              adminToken={adminToken}
+              data={adminData}
+              onStateUpdate={onStateUpdate}
+            />
+          )}
+          {activeTab === 'errors' && (
+            <ErrorsTab
               adminToken={adminToken}
               data={adminData}
               onStateUpdate={onStateUpdate}

@@ -34,6 +34,7 @@ import { buildSticker } from './stickerEngine.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const AUTH_DIR = path.join(DATA_DIR, 'auth_info');
+const ERRORS_PATH = path.join(DATA_DIR, 'errors.json');
 const TMP_DIR = path.resolve(process.cwd(), 'tmp');
 const ATTEMPT_WATCHDOG_MS = 90000;
 const REQUESTER_DEDUP_TTL_MS = 3 * 60 * 1000;
@@ -231,10 +232,34 @@ export interface PublicDashboardSnapshot {
   };
 }
 
+export type StickerErrorCategory =
+  | 'copyright_audio'
+  | 'no_audio'
+  | 'private_or_unavailable'
+  | 'download_blocked'
+  | 'whatsapp_delivery'
+  | 'encode_or_timeout'
+  | 'other';
+
+export interface StickerErrorEntry {
+  id: string;
+  timestamp: string;
+  source: 'site' | 'grupo';
+  platform: SupportedPlatform | 'upload' | 'whatsapp';
+  target: string;
+  requesterName: string;
+  command: string;
+  withAudio: boolean;
+  category: StickerErrorCategory;
+  categoryLabel: string;
+  message: string;
+  rawDetail?: string;
+}
+
 interface InternalQueueJob {
   id: string;
   source: 'whatsapp' | 'web';
-  platform?: SupportedPlatform | 'upload';
+  platform?: SupportedPlatform | 'upload' | 'whatsapp';
   requesterName: string;
   groupJid: string;
   groupName: string;
@@ -246,6 +271,7 @@ interface InternalQueueJob {
   socialUrl: string | null;
   mediaMsg: WAMessage | null;
   localFilePath?: string;
+  originalFileName?: string;
   localMimeType?: string;
   localIsVideo?: boolean;
   withAudio: boolean;
@@ -470,6 +496,7 @@ export function isRetryableJobError(err: unknown): boolean {
     'plataforma não suportada',
     'removido',
     'privado',
+    'exige login',
     'não é um vídeo ou imagem',
     'não possui vídeo ou imagem',
     'formato de arquivo inválido',
@@ -496,6 +523,129 @@ export function isRetryableJobError(err: unknown): boolean {
     'já enviou essa mesma figurinha',
   ];
   return !nonRetryablePatterns.some((pattern) => msg.includes(pattern));
+}
+
+export function classifyJobError(
+  err: unknown,
+  meta?: { platform?: string; withAudio?: boolean }
+): {
+  category: StickerErrorCategory;
+  categoryLabel: string;
+  message: string;
+  rawDetail?: string;
+} {
+  const rawDetail = (err instanceof Error ? err.message : String(err || '')).trim();
+  const message = formatFriendlyJobError(err);
+  const lower = `${rawDetail} ${message}`.toLowerCase();
+
+  if (
+    lower.includes('direitos autorais') ||
+    lower.includes('silenciou o áudio') ||
+    lower.includes('should_mute_audio') ||
+    lower.includes('copyright') ||
+    (meta?.platform === 'instagram' &&
+      meta?.withAudio &&
+      (lower.includes('proteção de áudio') || lower.includes('sem áudio') || lower.includes('sem som')))
+  ) {
+    return {
+      category: 'copyright_audio',
+      categoryLabel: 'Direitos autorais / Áudio bloqueado',
+      message,
+      rawDetail: rawDetail && rawDetail !== message ? rawDetail : undefined,
+    };
+  }
+
+  if (
+    lower.includes('proteção de áudio') ||
+    lower.includes('sem áudio') ||
+    lower.includes('sem som') ||
+    lower.includes('sem faixa de áudio') ||
+    lower.includes('áudio inválido') ||
+    lower.includes('extrair o áudio')
+  ) {
+    return {
+      category: 'no_audio',
+      categoryLabel: 'Mídia sem áudio',
+      message,
+      rawDetail: rawDetail && rawDetail !== message ? rawDetail : undefined,
+    };
+  }
+
+  if (
+    lower.includes('whatsapp') ||
+    lower.includes('ack') ||
+    lower.includes('erro 4') ||
+    lower.includes('filtro de grupo') ||
+    lower.includes('do grupo') ||
+    lower.includes('neste grupo') ||
+    lower.includes('administradores') ||
+    lower.includes('desconectado') ||
+    lower.includes('reconect')
+  ) {
+    return {
+      category: 'whatsapp_delivery',
+      categoryLabel: 'Entrega no WhatsApp / Grupo',
+      message,
+      rawDetail: rawDetail && rawDetail !== message ? rawDetail : undefined,
+    };
+  }
+
+  if (
+    lower.includes('privado') ||
+    lower.includes('removido') ||
+    lower.includes('indisponível') ||
+    lower.includes('não encontrado') ||
+    lower.includes('broken')
+  ) {
+    return {
+      category: 'private_or_unavailable',
+      categoryLabel: 'Privado ou removido',
+      message,
+      rawDetail: rawDetail && rawDetail !== message ? rawDetail : undefined,
+    };
+  }
+
+  if (
+    lower.includes('bloqueou') ||
+    lower.includes('exige login') ||
+    lower.includes('não foi possível baixar') ||
+    lower.includes('não retornou') ||
+    lower.includes('http 401') ||
+    lower.includes('http 403') ||
+    lower.includes('http 429')
+  ) {
+    return {
+      category: 'download_blocked',
+      categoryLabel: 'Bloqueio ou erro no download',
+      message,
+      rawDetail: rawDetail && rawDetail !== message ? rawDetail : undefined,
+    };
+  }
+
+  if (
+    lower.includes('tempo limite') ||
+    lower.includes('timeout') ||
+    lower.includes('converter') ||
+    lower.includes('ffmpeg') ||
+    lower.includes('webp') ||
+    lower.includes('vazio') ||
+    lower.includes('limite configurado') ||
+    lower.includes('muito grande')
+  ) {
+    return {
+      category: 'encode_or_timeout',
+      categoryLabel: 'Conversão ou tempo limite',
+      message,
+      rawDetail: rawDetail && rawDetail !== message ? rawDetail : undefined,
+    };
+  }
+
+  return {
+    category: 'other',
+    categoryLabel: 'Outro erro',
+    message,
+    rawDetail: rawDetail && rawDetail !== message ? rawDetail : undefined,
+  };
 }
 
 async function curlDownloadWhatsAppEncrypted(
@@ -641,6 +791,7 @@ class WhatsAppBotManager extends EventEmitter {
   private healthStartTimer: NodeJS.Timeout | null = null;
   private manualDisconnect = false;
   private logs: ActivityLog[] = [];
+  private errorHistory: StickerErrorEntry[] = [];
   private recentBaileysLogs = new Map<string, number>();
   private ignoredCmdLogAt = new Map<string, number>();
   private isStarting = false;
@@ -682,6 +833,7 @@ class WhatsAppBotManager extends EventEmitter {
   constructor() {
     super();
     ensureDirs();
+    this.loadErrorHistory();
     this.restoreFromEnvIfNeeded();
   }
 
@@ -1321,6 +1473,78 @@ class WhatsAppBotManager extends EventEmitter {
     }
   }
 
+  private loadErrorHistory(): void {
+    try {
+      if (!fs.existsSync(ERRORS_PATH)) return;
+      const parsed = JSON.parse(fs.readFileSync(ERRORS_PATH, 'utf-8')) as unknown;
+      if (Array.isArray(parsed)) {
+        this.errorHistory = parsed.slice(0, 100) as StickerErrorEntry[];
+      }
+    } catch {
+      this.errorHistory = [];
+    }
+  }
+
+  private saveErrorHistory(): void {
+    try {
+      ensureDirs();
+      const tmpPath = `${ERRORS_PATH}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(this.errorHistory.slice(0, 100), null, 2), 'utf-8');
+      fs.renameSync(tmpPath, ERRORS_PATH);
+    } catch {
+      // Ignore disk persistence error
+    }
+  }
+
+  private describeJobTarget(job: InternalQueueJob): string {
+    if (job.socialUrl) return job.socialUrl;
+    if (job.originalFileName) return job.originalFileName;
+    if (job.mediaMsg?.message) {
+      const inner = unwrapMessage(job.mediaMsg.message);
+      if (inner?.documentMessage?.fileName) return inner.documentMessage.fileName;
+      if (inner?.videoMessage) return 'Vídeo enviado no grupo';
+      if (inner?.stickerMessage) return 'Figurinha enviada no grupo';
+      if (inner?.imageMessage) return 'Imagem enviada no grupo';
+    }
+    return job.platform === 'upload' ? 'Arquivo enviado pelo site' : 'Mídia do grupo';
+  }
+
+  recordDetailedError(job: InternalQueueJob, err: unknown): StickerErrorEntry {
+    const existing = this.errorHistory.find((e) => e.id === job.id);
+    if (existing) return existing;
+
+    const platform = job.platform || (job.socialUrl ? 'web' : job.localFilePath ? 'upload' : 'whatsapp');
+    const classified = classifyJobError(err, { platform, withAudio: job.withAudio });
+    const entry: StickerErrorEntry = {
+      id: job.id,
+      timestamp: new Date().toISOString(),
+      source: job.source === 'web' ? 'site' : 'grupo',
+      platform,
+      target: this.describeJobTarget(job),
+      requesterName: job.requesterName || 'Usuário',
+      command: job.command,
+      withAudio: job.withAudio,
+      category: classified.category,
+      categoryLabel: classified.categoryLabel,
+      message: classified.message,
+      rawDetail: classified.rawDetail,
+    };
+    this.errorHistory = [entry, ...this.errorHistory].slice(0, 100);
+    this.saveErrorHistory();
+    this.emit('update', this.getSnapshot());
+    return entry;
+  }
+
+  getErrors(): StickerErrorEntry[] {
+    return this.errorHistory;
+  }
+
+  clearErrors(): void {
+    this.errorHistory = [];
+    this.saveErrorHistory();
+    this.emit('update', this.getSnapshot());
+  }
+
   addLog(level: ActivityLog['level'], message: string, groupName?: string): void {
     const entry: ActivityLog = {
       id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -1608,9 +1832,13 @@ class WhatsAppBotManager extends EventEmitter {
   }
 
   private failAbandonedQueueJobs(reason: string): void {
+    const abandonErr = new Error(reason);
     for (const item of this.requestQueue) {
+      if (item.status === 'queued') {
+        this.recordDetailedError(item, abandonErr);
+      }
       if (item.abortController && !item.abortController.signal.aborted) {
-        item.abortController.abort(new Error(reason));
+        item.abortController.abort(abandonErr);
       }
       if (item.source === 'web') {
         this.setWebJobState(item.id, {
@@ -3251,9 +3479,19 @@ class WhatsAppBotManager extends EventEmitter {
     }
 
     const requesterName = resolveRequesterLabel(msg);
+    const urlValidation = socialUrl ? validateSocialMediaUrl(socialUrl) : null;
+    const jobPlatform: InternalQueueJob['platform'] = urlValidation?.valid
+      ? urlValidation.platform
+      : socialUrl
+        ? 'web'
+        : 'whatsapp';
+    const docFileName = !socialUrl && mediaMsg?.message
+      ? unwrapMessage(mediaMsg.message)?.documentMessage?.fileName || undefined
+      : undefined;
     const job: InternalQueueJob = {
       id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       source: 'whatsapp',
+      platform: jobPlatform,
       requesterName,
       groupJid: jid,
       groupName: group.name,
@@ -3264,6 +3502,7 @@ class WhatsAppBotManager extends EventEmitter {
       msg,
       socialUrl,
       mediaMsg,
+      originalFileName: docFileName,
       withAudio: isAudioCmd,
       framing: cfg.defaultFraming,
       dedupKey,
@@ -3512,6 +3751,7 @@ class WhatsAppBotManager extends EventEmitter {
       socialUrl: null,
       mediaMsg: null,
       localFilePath: params.filePath,
+      originalFileName: params.originalName,
       localMimeType: params.mimeType,
       localIsVideo: params.isVideo,
       withAudio: Boolean(params.withAudio),
@@ -3646,6 +3886,7 @@ class WhatsAppBotManager extends EventEmitter {
         }
 
         configStore.recordError();
+        this.recordDetailedError(nextJob, lastError);
         const reason = formatFriendlyJobError(lastError);
         if (nextJob.source === 'web') {
           this.setWebJobState(nextJob.id, {

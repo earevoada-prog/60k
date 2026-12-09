@@ -90,7 +90,7 @@ export const DEFAULT_CONFIG: BotConfig = {
   groupOnly: true,
   targetGroupJid: null,
   targetGroupName: '',
-  targetGroupInviteLink: '',
+  targetGroupInviteLink: 'https://chat.whatsapp.com/EvcrLt6kWm5CeGweZpIQKP?s=cl&p=i&iam=2',
   clearPrivateChatsOnMessage: false,
   autoRegisterGroups: false,
   welcomeEnabled: true,
@@ -228,7 +228,11 @@ export class ConfigStore {
           : null,
       targetGroupName: typeof parsed.targetGroupName === 'string' ? parsed.targetGroupName.trim() : '',
       targetGroupInviteLink:
-        typeof parsed.targetGroupInviteLink === 'string' ? parsed.targetGroupInviteLink.trim() : '',
+        typeof parsed.targetGroupInviteLink === 'string' && parsed.targetGroupInviteLink.trim()
+          ? parsed.targetGroupInviteLink.trim()
+          : parsed.customized
+            ? ''
+            : DEFAULT_CONFIG.targetGroupInviteLink,
       clearPrivateChatsOnMessage: Boolean(parsed.clearPrivateChatsOnMessage ?? false),
       autoRegisterGroups: parsed.autoRegisterGroups ?? DEFAULT_CONFIG.autoRegisterGroups,
       welcomeEnabled: parsed.welcomeEnabled ?? DEFAULT_CONFIG.welcomeEnabled,
@@ -511,7 +515,7 @@ export class ConfigStore {
     this.config.targetGroupName = group.name;
     if (typeof inviteLink === 'string' && inviteLink.trim()) {
       this.config.targetGroupInviteLink = inviteLink.trim();
-    } else if (previousJid !== jid) {
+    } else if (previousJid && previousJid !== jid) {
       this.config.targetGroupInviteLink = '';
     }
     this.config.customized = true;

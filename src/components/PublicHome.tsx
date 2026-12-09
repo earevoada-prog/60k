@@ -568,8 +568,8 @@ export function PublicHome({
 
       {/* Centered Single-Focus Dark Creator */}
       <main className="flex-1 flex items-center justify-center px-4 py-3 sm:py-6">
-        <div className="w-full max-w-lg space-y-6">
-          <div className="text-center space-y-2">
+        <div className="w-full max-w-lg space-y-4">
+          <div className="text-center space-y-2.5">
             <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-white text-balance">
               {publicState.siteTitle || 'Criar figurinha'}
             </h1>
@@ -577,17 +577,26 @@ export function PublicHome({
               {publicState.siteDescription ||
                 'TikTok · Instagram · X · ou qualquer link/arquivo de vídeo e foto'}
             </p>
-            {publicState.groupConfigured && publicState.groupInviteLink && (
-              <p className="text-xs text-zinc-400">
-                Destino:{' '}
+            {publicState.groupInviteLink ? (
+              <p className="pt-0.5 text-xs sm:text-sm font-medium text-zinc-200 leading-relaxed">
+                Entre antes no grupo para receber a figurinha{' '}
                 <a
                   href={publicState.groupInviteLink}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="text-blue-400 hover:text-blue-300 underline underline-offset-2 font-medium"
+                  className="font-semibold text-blue-400 hover:text-blue-300 underline decoration-blue-400/70 underline-offset-4 transition-colors"
                 >
-                  {publicState.groupName || 'Entrar no grupo do WhatsApp'}
+                  aqui
                 </a>
+                .
+              </p>
+            ) : (
+              <p className="pt-0.5 text-xs sm:text-sm font-medium text-zinc-300 leading-relaxed">
+                Entre antes no grupo para receber a figurinha
+                {publicState.groupConfigured && publicState.groupName
+                  ? ` (${publicState.groupName})`
+                  : ''}
+                .
               </p>
             )}
           </div>
@@ -596,16 +605,6 @@ export function PublicHome({
             onSubmit={handleSubmit}
             className="bg-[#121318] border border-zinc-800/90 rounded-2xl p-5 sm:p-6 space-y-4 shadow-[0_20px_50px_rgba(0,0,0,0.45)]"
           >
-            {!isMaintenancePaused && (!publicState.botOnline || !publicState.groupConfigured) && (
-              <div className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl bg-amber-950/45 border border-amber-800/60 text-xs text-amber-200 leading-relaxed">
-                <Info className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                <span>
-                  {!publicState.botOnline
-                    ? 'WhatsApp desconectado no momento. Conecte o bot no Painel ADM para enviar figurinhas.'
-                    : 'Nenhum grupo oficial sincronizado ainda. Sincronize o grupo no Painel ADM antes de enviar.'}
-                </span>
-              </div>
-            )}
             {isMaintenancePaused && (
               <div className="flex items-start gap-2.5 px-3.5 py-3 rounded-xl bg-amber-950/55 border border-amber-700/70 text-xs text-amber-100 leading-relaxed">
                 <PauseCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />

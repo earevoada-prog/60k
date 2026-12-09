@@ -12,6 +12,7 @@ process.env.SKIP_SERVER_LISTEN = '1';
 const execFileAsync = promisify(execFile);
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
+const ERRORS_PATH = path.join(DATA_DIR, 'errors.json');
 const TMP_DIR = path.resolve(process.cwd(), 'tmp');
 
 async function generateSyntheticMp4WithAudio(outPath: string, durationSec = 2): Promise<void> {
@@ -154,10 +155,12 @@ async function main() {
   if (!fs.existsSync(TMP_DIR)) fs.mkdirSync(TMP_DIR, { recursive: true });
   const hadConfigBefore = fs.existsSync(CONFIG_PATH);
   const originalConfigRaw = hadConfigBefore ? fs.readFileSync(CONFIG_PATH, 'utf-8') : null;
+  const hadErrorsBefore = fs.existsSync(ERRORS_PATH);
+  const originalErrorsRaw = hadErrorsBefore ? fs.readFileSync(ERRORS_PATH, 'utf-8') : null;
 
   const { buildSticker } = await import('../server/stickerEngine.ts');
   const { configStore } = await import('../server/configStore.ts');
-  const { computeWhatsAppAudioSidecar, installAudioStickerProtoHook, whatsappBot } = await import(
+  const { classifyJobError, computeWhatsAppAudioSidecar, installAudioStickerProtoHook, whatsappBot } = await import(
     '../server/whatsappBot.ts'
   );
   const { createExpressApp } = await import('../server.ts');
@@ -696,6 +699,27 @@ async function main() {
       assert.equal(failFinalJob.status, 'error', 'Refused ACK must NEVER report done');
       assert.match(failFinalJob.error || '', /erro 403/i);
       assert.equal(configStore.get().stats.totalStickers, countBeforeFail, 'Failed delivery must NOT increment totalStickers');
+
+      // Verify structured error history was captured & can be fetched + cleared via Admin Errors API
+      const stateAfterErrRes = await fetch(`${baseUrl}/api/admin/state`, {
+        headers: { Authorization: `Bearer ${loginJson.token}` },
+      });
+      assert.equal(stateAfterErrRes.status, 200);
+      const stateAfterErr = (await stateAfterErrRes.json()) as {
+        errors: Array<{ id: string; category: string; target: string; message: string }>;
+      };
+      const recordedFail = stateAfterErr.errors.find((e) => e.id === failUploadJson.job.id);
+      assert.ok(recordedFail, 'Failed job must be recorded in admin errors list');
+      assert.equal(recordedFail.category, 'whatsapp_delivery');
+      assert.equal(recordedFail.target, 'fail_check.png');
+
+      const clearErrRes = await fetch(`${baseUrl}/api/admin/errors`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${loginJson.token}` },
+      });
+      assert.equal(clearErrRes.status, 200);
+      const clearedState = (await clearErrRes.json()) as { errors: unknown[] };
+      assert.equal(clearedState.errors.length, 0, 'DELETE /api/admin/errors must clear error history');
       console.log('PASS Test 5');
     } finally {
       if (prevAdminPasscode === undefined) {
@@ -987,7 +1011,36 @@ async function main() {
     botReconnectPriv.manualDisconnect = false;
     console.log('PASS Test 9');
 
-    console.log('\nALL 9 TESTS PASSED SUCCESSFULLY!');
+    // =========================================================================
+    // TEST 10: Error Classification (Instagram Copyright Audio, Blocks, WhatsApp)
+    // =========================================================================
+    console.log('Running Test 10: Error classification for Instagram copyright audio & blocks...');
+    const igCopyright = classifyJobError(
+      new Error('Proteção de áudio (direitos autorais ou vídeo mudo): o Instagram removeu ou silenciou o áudio deste vídeo.'),
+      { platform: 'instagram', withAudio: true }
+    );
+    assert.equal(igCopyright.category, 'copyright_audio');
+
+    const regularNoAudio = classifyJobError(
+      new Error('Proteção de áudio: esse vídeo do TikTok está sem som. Marque "Sem áudio".'),
+      { platform: 'tiktok', withAudio: true }
+    );
+    assert.equal(regularNoAudio.category, 'no_audio');
+
+    const igPrivate = classifyJobError(new Error('Este perfil do Instagram é privado.'), {
+      platform: 'instagram',
+      withAudio: false,
+    });
+    assert.equal(igPrivate.category, 'private_or_unavailable');
+
+    const igLoginBlock = classifyJobError(
+      new Error('O Instagram bloqueou temporariamente a coleta deste link (exige login ou limite de acesso).'),
+      { platform: 'instagram', withAudio: true }
+    );
+    assert.equal(igLoginBlock.category, 'download_blocked');
+    console.log('PASS Test 10');
+
+    console.log('\nALL 10 TESTS PASSED SUCCESSFULLY!');
   } finally {
     const botCleanup = whatsappBot as unknown as { sock: WASocket | null; state: string; connectedUser: unknown };
     botCleanup.sock = null;
@@ -1007,6 +1060,11 @@ async function main() {
       fs.writeFileSync(CONFIG_PATH, originalConfigRaw, 'utf-8');
     } else if (fs.existsSync(CONFIG_PATH)) {
       fs.unlinkSync(CONFIG_PATH);
+    }
+    if (originalErrorsRaw !== null) {
+      fs.writeFileSync(ERRORS_PATH, originalErrorsRaw, 'utf-8');
+    } else if (fs.existsSync(ERRORS_PATH)) {
+      fs.unlinkSync(ERRORS_PATH);
     }
   }
 }

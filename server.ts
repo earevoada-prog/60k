@@ -68,6 +68,7 @@ function buildAdminStatePayload() {
     bot: whatsappBot.getSnapshot(),
     config: configStore.getSafeAdminConfig(),
     logs: whatsappBot.getLogs(),
+    errors: whatsappBot.getErrors(),
     metrics: getSystemMetrics(),
   };
 }
@@ -370,6 +371,11 @@ export async function createExpressApp(options?: { enableVite?: boolean }) {
   });
 
   app.get('/api/admin/state', requireAdmin, (_req, res) => {
+    res.json(buildAdminStatePayload());
+  });
+
+  app.delete('/api/admin/errors', requireAdmin, (_req, res) => {
+    whatsappBot.clearErrors();
     res.json(buildAdminStatePayload());
   });
 

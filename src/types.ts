@@ -111,6 +111,30 @@ export interface BotRuntimeSnapshot {
   globalProtection?: GlobalProtectionSnapshot;
 }
 
+export type StickerErrorCategory =
+  | 'copyright_audio'
+  | 'no_audio'
+  | 'private_or_unavailable'
+  | 'download_blocked'
+  | 'whatsapp_delivery'
+  | 'encode_or_timeout'
+  | 'other';
+
+export interface StickerErrorEntry {
+  id: string;
+  timestamp: string;
+  source: 'site' | 'grupo';
+  platform: SupportedPlatform | 'upload' | 'whatsapp';
+  target: string;
+  requesterName: string;
+  command: string;
+  withAudio: boolean;
+  category: StickerErrorCategory;
+  categoryLabel: string;
+  message: string;
+  rawDetail?: string;
+}
+
 export interface ActivityLog {
   id: string;
   timestamp: string;
@@ -131,6 +155,7 @@ export interface DashboardState {
   bot: BotRuntimeSnapshot;
   config: BotConfig;
   logs: ActivityLog[];
+  errors: StickerErrorEntry[];
   metrics: SystemMetrics;
 }
 

@@ -535,30 +535,37 @@ export function GroupsWelcomeTab({
                   </button>
                 </div>
               </div>
-
-              <form onSubmit={handleSavePublicInviteLink} className="pt-3 border-t border-emerald-800/50 flex flex-col sm:flex-row gap-2">
-                <input
-                  type="text"
-                  value={publicInviteInput}
-                  onChange={(e) => setPublicInviteInput(e.target.value)}
-                  placeholder="Link público de convite (https://chat.whatsapp.com/...)"
-                  className="flex-1 min-w-0 px-3 py-2 text-xs font-mono bg-[#09090B] border border-zinc-800 rounded-lg text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-blue-500"
-                />
-                <button
-                  type="submit"
-                  disabled={savingInviteLink}
-                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg whitespace-nowrap shrink-0"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  {savingInviteLink ? 'Salvando...' : 'Salvar link público'}
-                </button>
-              </form>
             </div>
           ) : (
             <div className="p-4 rounded-xl bg-[#09090B] border border-zinc-800 text-xs text-zinc-400">
               Nenhum grupo travado no momento. Cole o link acima e clique em <strong className="text-zinc-200">Buscar grupo</strong> ou <strong className="text-zinc-200">Sincronizar grupo</strong>, ou busque nos grupos já conectados abaixo.
             </div>
           )}
+
+          {/* Always-available public group invite link setting */}
+          <form onSubmit={handleSavePublicInviteLink} className="p-4 rounded-xl bg-[#09090B] border border-zinc-800 space-y-2">
+            <label htmlFor="public-invite-link" className="block text-xs font-medium text-zinc-300">
+              Link público de convite do grupo (ativa o link azul "aqui" no site)
+            </label>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                id="public-invite-link"
+                type="text"
+                value={publicInviteInput}
+                onChange={(e) => setPublicInviteInput(e.target.value)}
+                placeholder="https://chat.whatsapp.com/..."
+                className="flex-1 min-w-0 px-3 py-2 text-xs font-mono bg-[#121318] border border-zinc-800 rounded-lg text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-blue-500"
+              />
+              <button
+                type="submit"
+                disabled={savingInviteLink}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg whitespace-nowrap shrink-0"
+              >
+                <Save className="w-3.5 h-3.5" />
+                {savingInviteLink ? 'Salvando...' : 'Salvar link público'}
+              </button>
+            </div>
+          </form>
 
           {/* Search participating groups from connected WhatsApp account */}
           <div className="pt-3 border-t border-zinc-800 space-y-3">

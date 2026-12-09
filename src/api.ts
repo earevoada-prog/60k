@@ -276,3 +276,13 @@ export async function deleteGroup(token: string, jid: string) {
     token
   );
 }
+
+export async function clearAdminErrors(token: string) {
+  return apiFetch<DashboardState>(
+    '/api/admin/errors',
+    {
+      method: 'DELETE',
+    },
+    token
+  );
+}
