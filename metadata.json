@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix  Bot de Figurinhas com Áudio",
+  "description": "Painel de gerenciamento e motor de bot WhatsApp 24/7 para figurinhas animadas com áudio, foco exclusivo em grupos, suporte a Instagram, TikTok e X, e otimização para Render.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

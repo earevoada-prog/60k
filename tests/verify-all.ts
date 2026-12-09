@@ -1,0 +1,736 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import type { AddressInfo } from 'node:net';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { generateWAMessageFromContent, proto, type GroupMetadata, type WASocket } from '@whiskeysockets/baileys';
+
+process.env.SKIP_SERVER_LISTEN = '1';
+
+const execFileAsync = promisify(execFile);
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
+const TMP_DIR = path.resolve(process.cwd(), 'tmp');
+
+async function generateSyntheticMp4WithAudio(outPath: string, durationSec = 2): Promise<void> {
+  await execFileAsync('ffmpeg', [
+    '-y',
+    '-f',
+    'lavfi',
+    '-i',
+    `testsrc=size=640x480:rate=15:duration=${durationSec}`,
+    '-f',
+    'lavfi',
+    '-i',
+    `sine=frequency=520:sample_rate=44100:duration=${durationSec}`,
+    '-c:v',
+    'libx264',
+    '-pix_fmt',
+    'yuv420p',
+    '-c:a',
+    'aac',
+    '-b:a',
+    '96k',
+    '-shortest',
+    outPath,
+  ]);
+}
+
+async function generateSilentMp4(outPath: string, durationSec = 2): Promise<void> {
+  await execFileAsync('ffmpeg', [
+    '-y',
+    '-f',
+    'lavfi',
+    '-i',
+    `color=c=blue:size=480x480:rate=12:duration=${durationSec}`,
+    '-c:v',
+    'libx264',
+    '-pix_fmt',
+    'yuv420p',
+    '-an',
+    outPath,
+  ]);
+}
+
+async function generateStaticPng(outPath: string): Promise<void> {
+  await execFileAsync('ffmpeg', [
+    '-y',
+    '-f',
+    'lavfi',
+    '-i',
+    'color=c=crimson:size=480x360',
+    '-frames:v',
+    '1',
+    outPath,
+  ]);
+}
+
+function extractExifJson(webpBuf: Buffer): Record<string, unknown> {
+  let offset = 12;
+  while (offset + 8 <= webpBuf.length) {
+    const id = webpBuf.subarray(offset, offset + 4).toString('ascii');
+    const size = webpBuf.readUInt32LE(offset + 4);
+    const start = offset + 8;
+    const end = Math.min(start + size, webpBuf.length);
+    if (id === 'EXIF') {
+      const data = webpBuf.subarray(start, end);
+      const jsonStr = data.subarray(22).toString('utf-8');
+      return JSON.parse(jsonStr) as Record<string, unknown>;
+    }
+    offset = start + size + (size % 2);
+  }
+  throw new Error('EXIF chunk missing from WebP');
+}
+
+function createFakeSocket(options: {
+  userId?: string;
+  userLid?: string;
+  groups: Record<string, GroupMetadata>;
+  inviteGroups?: Record<string, GroupMetadata>;
+  onAcceptInvite?: (code: string) => Promise<string>;
+  onRelay: (
+    jid: string,
+    message: proto.IMessage,
+    opts: { messageId?: string; useCachedGroupMetadata?: boolean; useUserDevicesCache?: boolean }
+  ) => Promise<void>;
+}): WASocket {
+  const userId = options.userId || '5511999990000:1@s.whatsapp.net';
+  const userLid = options.userLid || '100200300400:1@lid';
+  const fakeSock = {
+    user: {
+      id: userId,
+      lid: userLid,
+      name: 'Bot Teste',
+    },
+    ws: {
+      isOpen: true,
+      on: () => {},
+      off: () => {},
+    },
+    ev: {
+      on: () => {},
+      off: () => {},
+    },
+    groupMetadata: async (jid: string) => {
+      const g = options.groups[jid];
+      if (!g) throw new Error('item-not-found (404)');
+      return g;
+    },
+    groupFetchAllParticipating: async () => ({ ...options.groups }),
+    groupGetInviteInfo: async (code: string) => {
+      const g = options.inviteGroups?.[code];
+      if (!g) throw new Error('invite-not-found');
+      return g;
+    },
+    groupAcceptInvite: async (code: string) => {
+      if (options.onAcceptInvite) {
+        return options.onAcceptInvite(code);
+      }
+      throw new Error('approval-required');
+    },
+    groupInviteCode: async () => 'TESTCODE123456',
+    waUploadToServer: async (
+      _stream: unknown,
+      _opts: unknown
+    ): Promise<{ mediaUrl: string; directPath: string }> => ({
+      mediaUrl: 'https://mmg.whatsapp.net/v/t62.15575-24/fake-media-path',
+      directPath: '/v/t62.15575-24/fake-media-path',
+    }),
+    relayMessage: async (
+      jid: string,
+      message: proto.IMessage,
+      opts: { messageId?: string; useCachedGroupMetadata?: boolean; useUserDevicesCache?: boolean }
+    ) => {
+      await options.onRelay(jid, message, opts);
+      return opts.messageId || `MSG_${Date.now()}`;
+    },
+  };
+  return fakeSock as unknown as WASocket;
+}
+
+async function main() {
+  if (!fs.existsSync(TMP_DIR)) fs.mkdirSync(TMP_DIR, { recursive: true });
+  const hadConfigBefore = fs.existsSync(CONFIG_PATH);
+  const originalConfigRaw = hadConfigBefore ? fs.readFileSync(CONFIG_PATH, 'utf-8') : null;
+
+  const { buildSticker } = await import('../server/stickerEngine.ts');
+  const { configStore } = await import('../server/configStore.ts');
+  const { computeWhatsAppAudioSidecar, installAudioStickerProtoHook, whatsappBot } = await import(
+    '../server/whatsappBot.ts'
+  );
+  const { createExpressApp } = await import('../server.ts');
+
+  const testFiles: string[] = [];
+  const trackTmp = (name: string) => {
+    const full = path.join(TMP_DIR, name);
+    testFiles.push(full);
+    return full;
+  };
+
+  try {
+    // =========================================================================
+    // TEST 1: Audio Sticker Protobuf + Sidecar + Baileys Roundtrip
+    // =========================================================================
+    console.log('Running Test 1: Audio sticker protobuf & sidecar roundtrip...');
+    installAudioStickerProtoHook();
+    const fakeOgg = Buffer.concat([Buffer.from('OggS'), Buffer.alloc(128, 7), Buffer.from('OpusHead'), Buffer.alloc(2048, 3)]);
+    const mediaKey = crypto.randomBytes(32);
+    const sidecar = await computeWhatsAppAudioSidecar(fakeOgg, mediaKey);
+    assert.ok(sidecar instanceof Uint8Array && sidecar.length >= 10, 'Sidecar must have >= 10 bytes');
+
+    const builtWa = generateWAMessageFromContent(
+      '120363000000000001@g.us',
+      {
+        stickerMessage: {
+          url: 'https://mmg.whatsapp.net/v/t62.15575-24/stk',
+          directPath: '/v/t62.15575-24/stk',
+          mediaKey: crypto.randomBytes(32),
+          fileSha256: crypto.randomBytes(32),
+          fileEncSha256: crypto.randomBytes(32),
+          fileLength: 12345,
+          mimetype: 'image/webp',
+          isAnimated: true,
+          width: 512,
+          height: 512,
+          audioMessage: {
+            url: 'https://mmg.whatsapp.net/v/t62.15575-24/aud',
+            directPath: '/v/t62.15575-24/aud',
+            mediaKey,
+            fileSha256: crypto.randomBytes(32),
+            fileEncSha256: crypto.randomBytes(32),
+            fileLength: fakeOgg.length,
+            mimetype: 'audio/ogg; codecs=opus',
+            seconds: 2,
+            ptt: false,
+            streamingSidecar: sidecar,
+          },
+        },
+      },
+      { userJid: '5511999990000@s.whatsapp.net', ephemeralExpiration: 86400 }
+    );
+    const encoded = proto.Message.encode(builtWa.message!).finish();
+    const decoded = proto.Message.decode(encoded);
+    assert.ok(decoded.audioStickerMessage?.message?.stickerMessage, 'Must encode as audioStickerMessage');
+    assert.ok(
+      decoded.audioStickerMessage.message.stickerMessage.audioMessage?.streamingSidecar?.length,
+      'Decoded stickerMessage.audioMessage must preserve streamingSidecar'
+    );
+    assert.equal(
+      decoded.audioStickerMessage.message.stickerMessage.contextInfo?.expiration,
+      86400,
+      'Must preserve ephemeral expiration'
+    );
+    console.log('PASS Test 1');
+
+    // =========================================================================
+    // TEST 2: Real FFmpeg Video-WITH-Audio -> Animated WebP + Playable Ogg Opus
+    // =========================================================================
+    console.log('Running Test 2: Real FFmpeg video-with-audio sticker generation (cover + contain)...');
+    const avInput = trackTmp(`test_av_${Date.now()}.mp4`);
+    await generateSyntheticMp4WithAudio(avInput, 2);
+
+    for (const framing of ['cover', 'contain'] as const) {
+      const res = await buildSticker({
+        inputPath: avInput,
+        framing,
+        withAudio: true,
+        packName: 'Teste Pack',
+        packAuthor: 'Neitan',
+        optimization: configStore.get().optimization,
+      });
+
+      assert.equal(res.isAnimated, true, `Framing ${framing} must produce animated WebP`);
+      assert.equal(res.hasAudio, true, `Framing ${framing} must include audio`);
+      assert.ok(res.webpBuffer.length <= 495 * 1024, 'WebP must fit <= 495KB');
+      assert.ok(
+        res.webpBuffer.includes(Buffer.from('ANIM')) && res.webpBuffer.includes(Buffer.from('ANMF')),
+        'Animated WebP must contain ANIM and ANMF chunks'
+      );
+      assert.ok(res.audioBuffer && res.audioBuffer.subarray(0, 4).toString('ascii') === 'OggS', 'Audio must be Ogg');
+      assert.ok(res.audioBuffer.includes(Buffer.from('OpusHead')), 'Audio must be Opus');
+
+      const expectedSha = crypto.createHash('sha256').update(res.audioBuffer).digest('base64');
+      const exif = extractExifJson(res.webpBuffer);
+      assert.equal(exif['sound-sha256'], expectedSha, 'EXIF sound-sha256 must match audio buffer sha256');
+
+      const tmpAudioCheck = trackTmp(`check_aud_${framing}_${Date.now()}.ogg`);
+      fs.writeFileSync(tmpAudioCheck, res.audioBuffer);
+      const { stdout: probeOut } = await execFileAsync('ffprobe', [
+        '-v',
+        'quiet',
+        '-print_format',
+        'json',
+        '-show_streams',
+        tmpAudioCheck,
+      ]);
+      const probed = JSON.parse(probeOut) as { streams?: Array<{ codec_name?: string; codec_type?: string }> };
+      assert.ok(
+        probed.streams?.some((s) => s.codec_type === 'audio' && s.codec_name === 'opus'),
+        'ffprobe must verify valid playable Opus audio stream'
+      );
+    }
+    console.log('PASS Test 2');
+
+    // =========================================================================
+    // TEST 3: Silent Video & Static PNG + Audio Protection Enforcement
+    // =========================================================================
+    console.log('Running Test 3: Silent video & static PNG + audio protection...');
+    const silentMp4 = trackTmp(`test_silent_${Date.now()}.mp4`);
+    const staticPng = trackTmp(`test_static_${Date.now()}.png`);
+    await Promise.all([generateSilentMp4(silentMp4, 2), generateStaticPng(staticPng)]);
+
+    const silentSticker = await buildSticker({
+      inputPath: silentMp4,
+      framing: 'cover',
+      withAudio: false,
+      packName: 'Teste Pack',
+      packAuthor: 'Neitan',
+      optimization: configStore.get().optimization,
+    });
+    assert.equal(silentSticker.isAnimated, true);
+    assert.equal(silentSticker.hasAudio, false);
+    assert.equal(silentSticker.audioBuffer, null);
+
+    const staticSticker = await buildSticker({
+      inputPath: staticPng,
+      knownIsStaticImage: true,
+      framing: 'contain',
+      withAudio: false,
+      packName: 'Teste Pack',
+      packAuthor: 'Neitan',
+      optimization: configStore.get().optimization,
+    });
+    assert.equal(staticSticker.isAnimated, false);
+    assert.equal(staticSticker.hasAudio, false);
+
+    await assert.rejects(
+      () =>
+        buildSticker({
+          inputPath: silentMp4,
+          framing: 'cover',
+          withAudio: true,
+          packName: 'Teste Pack',
+          packAuthor: 'Neitan',
+          optimization: configStore.get().optimization,
+        }),
+      /Proteção de áudio/i,
+      'Silent video with withAudio=true must reject'
+    );
+
+    await assert.rejects(
+      () =>
+        buildSticker({
+          inputPath: staticPng,
+          knownIsStaticImage: true,
+          framing: 'cover',
+          withAudio: true,
+          packName: 'Teste Pack',
+          packAuthor: 'Neitan',
+          optimization: configStore.get().optimization,
+        }),
+      /Proteção de áudio/i,
+      'Static image with withAudio=true must reject'
+    );
+    console.log('PASS Test 3');
+
+    // =========================================================================
+    // TEST 4: Group Verification Filter, Sync Verification & Zero-False-Positive ACK
+    // =========================================================================
+    console.log('Running Test 4: Group verification filter & anti-false-positive ACK tests...');
+    const validGroupJid = '120363000000111222@g.us';
+    const otherGroupJid = '120363000000999888@g.us';
+    const botInternal = whatsappBot as unknown as {
+      sock: WASocket | null;
+      state: string;
+      connectedUser: { id: string; name: string } | null;
+      groupMetadataCache: Map<string, unknown>;
+      createServerAckWaiter: (msgId: string, expectedJid?: string, timeoutMs?: number) => {
+        promise: Promise<void>;
+        cancel: () => void;
+      };
+    };
+
+    const groupsMap: Record<string, GroupMetadata> = {
+      [validGroupJid]: {
+        id: validGroupJid,
+        subject: 'Grupo Oficial Teste',
+        participants: [
+          { id: '5511999990000@s.whatsapp.net', admin: null },
+          { id: '5511888887777@s.whatsapp.net', admin: 'superadmin' },
+        ],
+        size: 2,
+        announce: false,
+      } as GroupMetadata,
+    };
+
+    let relayMode: 'ack_ok' | 'ack_403' | 'ack_479_then_ok' | 'no_ack' = 'ack_ok';
+    let relayCount = 0;
+
+    const fakeSock = createFakeSocket({
+      groups: groupsMap,
+      inviteGroups: {
+        UNJOINEDCODE123: {
+          id: '120363000000333444@g.us',
+          subject: 'Grupo Pendente Aprovacao',
+          participants: [{ id: '5511777776666@s.whatsapp.net', admin: 'superadmin' }],
+          size: 1,
+        } as GroupMetadata,
+        JOINEDCODE12345: groupsMap[validGroupJid],
+      },
+      onRelay: async (jid, _msg, opts) => {
+        relayCount += 1;
+        const msgId = opts.messageId!;
+        if (relayMode === 'ack_ok') {
+          setImmediate(() => whatsappBot.handleServerMessageAck({ attrs: { id: msgId, from: jid } }));
+        } else if (relayMode === 'ack_403') {
+          setImmediate(() =>
+            whatsappBot.handleServerMessageAck({ attrs: { id: msgId, from: jid, error: '403' } })
+          );
+        } else if (relayMode === 'ack_479_then_ok') {
+          const isFirst = relayCount === 1;
+          setImmediate(() =>
+            whatsappBot.handleServerMessageAck({
+              attrs: isFirst ? { id: msgId, from: jid, error: '479' } : { id: msgId, from: jid },
+            })
+          );
+        }
+      },
+    });
+
+    botInternal.sock = fakeSock;
+    botInternal.state = 'connected';
+    botInternal.connectedUser = { id: '5511999990000:1@s.whatsapp.net', name: 'Bot Teste' };
+    botInternal.groupMetadataCache.clear();
+    configStore.clearTargetGroup();
+    configStore.update({
+      optimization: {
+        ...configStore.get().optimization,
+        globalLimitEnabled: false,
+        cooldownSec: 0,
+      },
+    });
+
+    // 4a. Unjoined invite link MUST NOT lock/save group (both accept failure and pending-approval return)
+    await assert.rejects(
+      () => whatsappBot.syncGroupByInviteLink('https://chat.whatsapp.com/UNJOINEDCODE123'),
+      /Não foi possível entrar automaticamente|ainda não entrou neste grupo/i,
+      'syncGroupByInviteLink must refuse unjoined/approval-pending group'
+    );
+    assert.equal(configStore.get().targetGroupJid, null, 'Unjoined group must NOT be saved');
+
+    const pendingApprovalSock = createFakeSocket({
+      groups: groupsMap,
+      inviteGroups: {
+        PENDINGCODE1234: {
+          id: '120363000000333444@g.us',
+          subject: 'Grupo Pendente Aprovacao',
+          participants: [{ id: '5511777776666@s.whatsapp.net', admin: 'superadmin' }],
+          size: 1,
+        } as GroupMetadata,
+      },
+      onAcceptInvite: async () => '120363000000333444@g.us',
+      onRelay: async () => {},
+    });
+    botInternal.sock = pendingApprovalSock;
+    await assert.rejects(
+      () => whatsappBot.syncGroupByInviteLink('https://chat.whatsapp.com/PENDINGCODE1234'),
+      /ainda não entrou neste grupo/i,
+      'syncGroupByInviteLink must refuse when bot is not listed in participants after accept'
+    );
+    assert.equal(configStore.get().targetGroupJid, null, 'Pending-approval group must NOT be saved');
+    botInternal.sock = fakeSock;
+
+    // 4b. Joined invite link MUST verify membership and lock target group
+    await whatsappBot.syncGroupByInviteLink('https://chat.whatsapp.com/JOINEDCODE12345');
+    assert.equal(configStore.get().targetGroupJid, validGroupJid);
+
+    // 4c. Wrong group JID blocked by filter
+    await assert.rejects(
+      () =>
+        whatsappBot.sendStickerToGroup(
+          otherGroupJid,
+          silentSticker.webpBuffer,
+          null,
+          undefined,
+          false,
+          2,
+          undefined,
+          true,
+          'job_wrong_group'
+        ),
+      /Filtro de grupo/i
+    );
+
+    // 4d. Bot removed from group blocked by filter
+    groupsMap[validGroupJid].participants = [{ id: '5511888887777@s.whatsapp.net', admin: 'superadmin' }];
+    botInternal.groupMetadataCache.clear();
+    await assert.rejects(
+      () =>
+        whatsappBot.sendStickerToGroup(
+          validGroupJid,
+          silentSticker.webpBuffer,
+          null,
+          undefined,
+          false,
+          2,
+          undefined,
+          true,
+          'job_not_member'
+        ),
+      /não faz parte do grupo/i
+    );
+
+    // 4e. Admin-only group (`announce: true`) when bot is NOT admin blocked by filter
+    groupsMap[validGroupJid].participants = [
+      { id: '5511999990000@s.whatsapp.net', admin: null },
+      { id: '5511888887777@s.whatsapp.net', admin: 'superadmin' },
+    ];
+    groupsMap[validGroupJid].announce = true;
+    botInternal.groupMetadataCache.clear();
+    await assert.rejects(
+      () =>
+        whatsappBot.sendStickerToGroup(
+          validGroupJid,
+          silentSticker.webpBuffer,
+          null,
+          undefined,
+          false,
+          2,
+          undefined,
+          true,
+          'job_announce_blocked'
+        ),
+      /apenas para administradores/i
+    );
+
+    // Restore open group
+    groupsMap[validGroupJid].announce = false;
+    botInternal.groupMetadataCache.clear();
+
+    // 4f. ACK timeout MUST REJECT (never falsely resolve!)
+    const fastTimeoutWaiter = botInternal.createServerAckWaiter('MSG_TIMEOUT_CHECK', validGroupJid, 120);
+    await assert.rejects(() => fastTimeoutWaiter.promise, /sem ACK do servidor/i);
+
+    // 4g. ACK error 403 MUST REJECT (never mark delivered!)
+    relayMode = 'ack_403';
+    let callbackCalled = false;
+    await assert.rejects(
+      () =>
+        whatsappBot.sendStickerToGroup(
+          validGroupJid,
+          staticSticker.webpBuffer,
+          null,
+          undefined,
+          false,
+          0,
+          undefined,
+          false,
+          'job_ack_403',
+          () => {
+            callbackCalled = true;
+          }
+        ),
+      /erro 403/i
+    );
+    assert.equal(callbackCalled, false, 'onBeforeRelay must NOT fire on failed ACK');
+
+    // 4h. ACK 479 followed by cache clear + retry succeeds ONLY after real ACK!
+    relayMode = 'ack_479_then_ok';
+    relayCount = 0;
+    const retryRes = await whatsappBot.sendStickerToGroup(
+      validGroupJid,
+      staticSticker.webpBuffer,
+      null,
+      undefined,
+      false,
+      0,
+      undefined,
+      false,
+      'job_ack_479_retry',
+      () => {
+        callbackCalled = true;
+      }
+    );
+    assert.equal(relayCount, 2, 'Should retry once after 479');
+    assert.equal(callbackCalled, true, 'onBeforeRelay should fire after verified retry ACK');
+    assert.equal(retryRes.sentAudio, false);
+    console.log('PASS Test 4');
+
+    // =========================================================================
+    // TEST 5: Full Express HTTP + Upload + Audio Sticker Queue End-to-End
+    // =========================================================================
+    console.log('Running Test 5: Express HTTP + upload + queue + audio delivery end-to-end...');
+    relayMode = 'ack_ok';
+    let lastRelayedAudioMsg: proto.IMessage | null = null;
+    const e2eSock = createFakeSocket({
+      groups: groupsMap,
+      onRelay: async (jid, message, opts) => {
+        lastRelayedAudioMsg = message;
+        setImmediate(() => whatsappBot.handleServerMessageAck({ attrs: { id: opts.messageId!, from: jid } }));
+      },
+    });
+    botInternal.sock = e2eSock;
+    botInternal.state = 'connected';
+    botInternal.groupMetadataCache.clear();
+
+    const { app, httpServer } = await createExpressApp({ enableVite: false });
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+    const port = (httpServer.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const prevAdminPasscode = process.env.ADMIN_PASSCODE;
+    process.env.ADMIN_PASSCODE = 'test_adm_pass_2026';
+
+    try {
+      const healthRes = await fetch(`${baseUrl}/health`);
+      assert.equal(healthRes.status, 200);
+      const healthJson = (await healthRes.json()) as { ok: boolean; connectionState: string };
+      assert.equal(healthJson.ok, true);
+      assert.equal(healthJson.connectionState, 'connected');
+
+      const pubRes = await fetch(`${baseUrl}/api/public/state`);
+      assert.equal(pubRes.status, 200);
+      const pubJson = (await pubRes.json()) as { groupConfigured: boolean; botOnline: boolean };
+      assert.equal(pubJson.groupConfigured, true);
+      assert.equal(pubJson.botOnline, true);
+
+      const loginRes = await fetch(`${baseUrl}/api/admin/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'test_adm_pass_2026' }),
+      });
+      assert.equal(loginRes.status, 200);
+      const loginJson = (await loginRes.json()) as { token: string };
+      assert.ok(loginJson.token);
+
+      const verifyRes = await fetch(`${baseUrl}/api/admin/bot/verify-target-group`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${loginJson.token}` },
+      });
+      assert.equal(verifyRes.status, 200);
+      const verifyJson = (await verifyRes.json()) as {
+        verification: { isMember: boolean; jid: string };
+      };
+      assert.equal(verifyJson.verification.isMember, true);
+      assert.equal(verifyJson.verification.jid, validGroupJid);
+
+      const form = new FormData();
+      const mp4Bytes = fs.readFileSync(avInput);
+      form.append('media', new Blob([mp4Bytes], { type: 'video/mp4' }), 'clip_com_som.mp4');
+      form.append('withAudio', 'true');
+      form.append('requesterName', 'TesterE2E');
+
+      const uploadRes = await fetch(`${baseUrl}/api/public/stickers/upload`, {
+        method: 'POST',
+        body: form,
+      });
+      assert.equal(uploadRes.status, 202);
+      const uploadJson = (await uploadRes.json()) as { job: { id: string } };
+      assert.ok(uploadJson.job.id);
+
+      let finalJob: { status: string; sentAudio?: boolean; error?: string; webpKb?: number } | null = null;
+      const pollDeadline = Date.now() + 30000;
+      while (Date.now() < pollDeadline) {
+        const jobRes = await fetch(`${baseUrl}/api/public/jobs/${encodeURIComponent(uploadJson.job.id)}`);
+        const jobJson = (await jobRes.json()) as {
+          status: string;
+          sentAudio?: boolean;
+          error?: string;
+          webpKb?: number;
+        };
+        if (jobJson.status === 'done' || jobJson.status === 'error') {
+          finalJob = jobJson;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+
+      assert.ok(finalJob, 'Job must complete within timeout');
+      assert.equal(finalJob.status, 'done', `Expected done, got error: ${finalJob.error}`);
+      assert.equal(finalJob.sentAudio, true, 'Audio sticker job must confirm sentAudio=true');
+      assert.ok((finalJob.webpKb || 0) > 0 && (finalJob.webpKb || 0) <= 495);
+      assert.ok(lastRelayedAudioMsg, 'Socket relayMessage must have received audio sticker message');
+      const encodedRelayed = proto.Message.encode(lastRelayedAudioMsg).finish();
+      const decodedRelayed = proto.Message.decode(encodedRelayed);
+      assert.ok(
+        decodedRelayed.audioStickerMessage?.message?.stickerMessage?.audioMessage?.streamingSidecar?.length,
+        'Relayed message wire bytes must contain audioStickerMessage with audioMessage + streamingSidecar'
+      );
+
+      // Also verify that when WhatsApp refuses delivery (403 ACK), HTTP job transitions to error (NEVER false 'done')
+      const countBeforeFail = configStore.get().stats.totalStickers;
+      const e2eFailSock = createFakeSocket({
+        groups: groupsMap,
+        onRelay: async (jid, _message, opts) => {
+          setImmediate(() =>
+            whatsappBot.handleServerMessageAck({ attrs: { id: opts.messageId!, from: jid, error: '403' } })
+          );
+        },
+      });
+      botInternal.sock = e2eFailSock;
+      const failForm = new FormData();
+      failForm.append('media', new Blob([fs.readFileSync(staticPng)], { type: 'image/png' }), 'fail_check.png');
+      failForm.append('withAudio', 'false');
+      failForm.append('requesterName', 'TesterFail');
+
+      const failUploadRes = await fetch(`${baseUrl}/api/public/stickers/upload`, {
+        method: 'POST',
+        body: failForm,
+      });
+      assert.equal(failUploadRes.status, 202);
+      const failUploadJson = (await failUploadRes.json()) as { job: { id: string } };
+      let failFinalJob: { status: string; error?: string } | null = null;
+      const failDeadline = Date.now() + 20000;
+      while (Date.now() < failDeadline) {
+        const jr = await fetch(`${baseUrl}/api/public/jobs/${encodeURIComponent(failUploadJson.job.id)}`);
+        const jj = (await jr.json()) as { status: string; error?: string };
+        if (jj.status === 'done' || jj.status === 'error') {
+          failFinalJob = jj;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      assert.ok(failFinalJob, 'Fail check job must settle');
+      assert.equal(failFinalJob.status, 'error', 'Refused ACK must NEVER report done');
+      assert.match(failFinalJob.error || '', /erro 403/i);
+      assert.equal(configStore.get().stats.totalStickers, countBeforeFail, 'Failed delivery must NOT increment totalStickers');
+      console.log('PASS Test 5');
+    } finally {
+      if (prevAdminPasscode === undefined) {
+        delete process.env.ADMIN_PASSCODE;
+      } else {
+        process.env.ADMIN_PASSCODE = prevAdminPasscode;
+      }
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    }
+
+    console.log('\nALL 5 TESTS PASSED SUCCESSFULLY!');
+  } finally {
+    const botCleanup = whatsappBot as unknown as { sock: WASocket | null; state: string; connectedUser: unknown };
+    botCleanup.sock = null;
+    botCleanup.state = 'disconnected';
+    botCleanup.connectedUser = null;
+
+    for (const f of testFiles) {
+      if (fs.existsSync(f)) {
+        try {
+          fs.unlinkSync(f);
+        } catch {
+          // Ignore cleanup
+        }
+      }
+    }
+    if (originalConfigRaw !== null) {
+      fs.writeFileSync(CONFIG_PATH, originalConfigRaw, 'utf-8');
+    } else if (fs.existsSync(CONFIG_PATH)) {
+      fs.unlinkSync(CONFIG_PATH);
+    }
+  }
+}
+
+main().catch((err) => {
+  console.error('TEST SUITE FAILED:', err);
+  process.exit(1);
+});

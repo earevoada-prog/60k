@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: zapsticker-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3000"
+      - key: NODE_OPTIONS
+        value: "--max-old-space-size=384"
+      - key: WHATSAPP_SESSION_B64
+        sync: false
+      - key: COBALT_API_URL
+        sync: false

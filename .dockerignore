@@ -1,0 +1,10 @@
+node_modules
+dist
+tmp
+data
+auth_info
+.git
+.env
+.env.*
+!.env.example
+*.log
