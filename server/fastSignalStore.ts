@@ -190,7 +190,7 @@ export function createFastSignalKeyStore(
       return result;
     },
 
-    set(data: SignalDataSet): void {
+    async set(data: SignalDataSet): Promise<void> {
       let hasMutations = false;
       for (const typeKey of Object.keys(data) as Array<keyof SignalDataTypeMap>) {
         const bucket = data[typeKey];
@@ -264,13 +264,18 @@ export interface PersistentUserDevicesCache extends PossiblyExtendedCacheStore {
 
 export function createFastUserDevicesCache(
   persistPath?: string,
-  ttlMs = 12 * 60 * 60 * 1000,
+  ttlMs = 60 * 60 * 1000,
   maxEntries = 15000
 ): PersistentUserDevicesCache {
   const store = new Map<string, { value: unknown; expiresAt: number }>();
-  const missCounts = new Map<string, number>();
   let saveTimer: NodeJS.Timeout | null = null;
   let dirty = false;
+
+  const isValidCachedValue = (val: unknown): boolean => {
+    if (val === null || val === undefined) return false;
+    if (Array.isArray(val) && val.length === 0) return false;
+    return true;
+  };
 
   const loadFromDisk = (): void => {
     if (!persistPath || !fs.existsSync(persistPath)) return;
@@ -280,7 +285,7 @@ export function createFastUserDevicesCache(
       if (!parsed || typeof parsed !== 'object') return;
       const now = Date.now();
       for (const [k, entry] of Object.entries(parsed)) {
-        if (entry && Array.isArray(entry.value) && entry.expiresAt > now) {
+        if (entry && Array.isArray(entry.value) && entry.value.length > 0 && entry.expiresAt > now) {
           store.set(k, entry);
         }
       }
@@ -328,7 +333,7 @@ export function createFastUserDevicesCache(
   const readValid = <T>(key: string): T | undefined => {
     const entry = store.get(key);
     if (!entry) return undefined;
-    if (Date.now() > entry.expiresAt) {
+    if (Date.now() > entry.expiresAt || !isValidCachedValue(entry.value)) {
       store.delete(key);
       return undefined;
     }
@@ -338,7 +343,15 @@ export function createFastUserDevicesCache(
   };
 
   const writeEntry = <T>(key: string, value: T, customTtlMs = ttlMs): void => {
-    missCounts.delete(key);
+    // Never cache empty arrays or nullish values: in Baileys `[]` is truthy and causes
+    // getUSyncDevices() to skip USync and omit participants from group SenderKey distribution.
+    if (!isValidCachedValue(value)) {
+      if (store.delete(key)) {
+        dirty = true;
+        scheduleSave();
+      }
+      return;
+    }
     if (store.has(key)) store.delete(key);
     store.set(key, { value, expiresAt: Date.now() + customTtlMs });
     while (store.size > maxEntries) {
@@ -360,7 +373,6 @@ export function createFastUserDevicesCache(
       writeEntry(key, value);
     },
     del(key: string): void {
-      missCounts.delete(key);
       if (store.delete(key)) {
         dirty = true;
         scheduleSave();
@@ -368,7 +380,6 @@ export function createFastUserDevicesCache(
     },
     flushAll(): void {
       store.clear();
-      missCounts.clear();
       dirty = false;
       if (saveTimer) {
         clearTimeout(saveTimer);
@@ -385,21 +396,7 @@ export function createFastUserDevicesCache(
     async mget<T>(keys: string[]): Promise<Record<string, T | undefined>> {
       const out: Record<string, T | undefined> = {};
       for (const k of keys) {
-        const hit = readValid<T>(k);
-        if (hit !== undefined) {
-          out[k] = hit;
-          continue;
-        }
-        // Negative-cache accounts that repeatedly returned 0 devices across 2+ USync queries
-        const prevMiss = missCounts.get(k) || 0;
-        if (prevMiss >= 2) {
-          const emptyArr = [] as unknown as T;
-          writeEntry(k, emptyArr, 15 * 60 * 1000);
-          out[k] = emptyArr;
-        } else {
-          missCounts.set(k, prevMiss + 1);
-          out[k] = undefined;
-        }
+        out[k] = readValid<T>(k);
       }
       return out;
     },
@@ -411,7 +408,6 @@ export function createFastUserDevicesCache(
     mdel(keys: string[]): void {
       let deleted = false;
       for (const k of keys) {
-        missCounts.delete(k);
         if (store.delete(k)) deleted = true;
       }
       if (deleted) {
@@ -422,12 +418,9 @@ export function createFastUserDevicesCache(
     flush: flushToDisk,
     reload: () => {
       store.clear();
-      missCounts.clear();
       loadFromDisk();
     },
-    resetMisses: () => {
-      missCounts.clear();
-    },
+    resetMisses: () => {},
     close(): void {
       flushToDisk();
     },

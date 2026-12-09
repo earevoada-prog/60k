@@ -706,7 +706,205 @@ async function main() {
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     }
 
-    console.log('\nALL 5 TESTS PASSED SUCCESSFULLY!');
+    // =========================================================================
+    // TEST 6: FastUserDevicesCache NEVER negative-caches [] on misses
+    // =========================================================================
+    console.log('Running Test 6: userDevicesCache never negative-caches empty arrays...');
+    const { createFastSignalKeyStore, createFastUserDevicesCache } = await import('../server/fastSignalStore.ts');
+    const tmpDevicesCachePath = trackTmp(`devices_cache_${Date.now()}.json`);
+    const devCache = createFastUserDevicesCache(tmpDevicesCachePath);
+    const cacheMget = devCache.mget;
+    const cacheMset = devCache.mset;
+    if (!cacheMget || !cacheMset) {
+      throw new Error('userDevicesCache must implement mget and mset');
+    }
+    for (let i = 0; i < 6; i++) {
+      const mgetMiss: Record<string, unknown> = await cacheMget(['551100001111@s.whatsapp.net', '999888777@lid']);
+      assert.equal(
+        mgetMiss['551100001111@s.whatsapp.net'],
+        undefined,
+        `Miss #${i + 1} must return undefined (never []) so Baileys performs USync`
+      );
+      assert.equal(
+        mgetMiss['999888777@lid'],
+        undefined,
+        `LID miss #${i + 1} must return undefined (never [])`
+      );
+    }
+    devCache.set('empty_key', []);
+    assert.equal(devCache.get('empty_key'), undefined, 'Empty array set must never be stored');
+    cacheMset([{ key: 'empty_mset', value: [] }]);
+    assert.equal((await cacheMget(['empty_mset']))['empty_mset'], undefined, 'Empty mset must not stick');
+    const realDevices = [{ user: '551100001111', device: 0, jid: '551100001111:0@s.whatsapp.net' }];
+    cacheMset([{ key: '551100001111@s.whatsapp.net', value: realDevices }]);
+    const hitMap = await cacheMget<typeof realDevices>(['551100001111@s.whatsapp.net']);
+    assert.deepEqual(hitMap['551100001111@s.whatsapp.net'], realDevices);
+    devCache.flushAll();
+    console.log('PASS Test 6');
+
+    // =========================================================================
+    // TEST 7: Auth creds validation + w:p ping stanza + KeyStore listIds cleanup
+    // =========================================================================
+    console.log('Running Test 7: Auth creds validation, w:p ping IQ, and sender-key purge...');
+    const { isCredsAuthenticated } = await import('../server/whatsappBot.ts');
+    assert.equal(isCredsAuthenticated(null), false);
+    assert.equal(
+      isCredsAuthenticated({ registered: false, me: { id: '5511999990000@s.whatsapp.net' } }),
+      false,
+      'Unfinished pairing-code creds (no account, registered=false) must NOT be treated as authenticated'
+    );
+    assert.equal(
+      isCredsAuthenticated({
+        registered: false,
+        me: { id: '5511999990000:1@s.whatsapp.net' },
+        account: { details: 'abc' },
+      }),
+      true,
+      'QR pair-success creds (me.id + account) must be treated as authenticated during 515 restart'
+    );
+    assert.equal(isCredsAuthenticated({ registered: true }), true);
+
+    let capturedPingNode: { tag?: string; attrs?: Record<string, string>; content?: unknown[] } | null = null;
+    const pingSock = {
+      ...fakeSock,
+      query: async (node: { tag?: string; attrs?: Record<string, string>; content?: unknown[] }) => {
+        capturedPingNode = node;
+        return { tag: 'iq', attrs: { type: 'result' } };
+      },
+      refreshMediaConn: async () => ({}),
+    } as unknown as WASocket;
+    botInternal.sock = pingSock;
+    botInternal.state = 'connected';
+    const healthSnap = await whatsappBot.measureConnectionHealth();
+    assert.equal(healthSnap.connectionState, 'connected');
+    assert.ok(capturedPingNode, 'measureConnectionHealth must send w:p query');
+    assert.equal((capturedPingNode as { attrs?: Record<string, string> }).attrs?.xmlns, 'w:p');
+    assert.ok(
+      Array.isArray((capturedPingNode as { content?: unknown[] }).content) &&
+        ((capturedPingNode as { content?: Array<{ tag?: string }> }).content?.[0]?.tag === 'ping'),
+      'w:p IQ must include <ping/> child stanza'
+    );
+    console.log('PASS Test 7');
+
+    // =========================================================================
+    // TEST 8: LID Group Addressing Mode + 479 SenderKey/Device Purge + Delivery
+    // =========================================================================
+    console.log('Running Test 8: LID group addressing mode + sender-key purge on 479 retry...');
+    const lidGroupJid = '120363000000777888@g.us';
+    const lidGroupsMap: Record<string, GroupMetadata> = {
+      [lidGroupJid]: {
+        id: lidGroupJid,
+        subject: 'Grupo LID Oficial',
+        addressingMode: 'lid',
+        participants: [
+          { id: '100200300400@lid', admin: null },
+          { id: '900800700600@lid', admin: 'superadmin' },
+        ],
+        size: 2,
+        announce: false,
+      } as unknown as GroupMetadata,
+    };
+
+    const backingSenderKeys = new Map<string, unknown>([
+      [`${lidGroupJid}::100200300400::1`, { stale: true }],
+      ['unrelated_group@g.us::100200300400::1', { keep: true }],
+    ]);
+    const backingSenderMemory = new Map<string, unknown>([
+      [lidGroupJid, { '900800700600:0@lid': true }],
+    ]);
+    const fastKeysHandle = createFastSignalKeyStore({
+      get: async (type, ids) => {
+        const out: Record<string, unknown> = {};
+        const src = type === 'sender-key' ? backingSenderKeys : type === 'sender-key-memory' ? backingSenderMemory : null;
+        if (src) {
+          for (const id of ids) {
+            if (src.has(id)) out[id] = src.get(id);
+          }
+        }
+        return out as never;
+      },
+      set: async (data) => {
+        for (const [k, v] of Object.entries(data['sender-key'] || {})) {
+          if (v === null || v === undefined) backingSenderKeys.delete(k);
+          else backingSenderKeys.set(k, v);
+        }
+        for (const [k, v] of Object.entries(data['sender-key-memory'] || {})) {
+          if (v === null || v === undefined) backingSenderMemory.delete(k);
+          else backingSenderMemory.set(k, v);
+        }
+      },
+      listIds: async function* (type) {
+        if (type === 'sender-key') {
+          for (const k of backingSenderKeys.keys()) yield k;
+        }
+      },
+    });
+
+    let lidRelayAttempts = 0;
+    const lidSock = createFakeSocket({
+      userId: '5511999990000:1@s.whatsapp.net',
+      userLid: '100200300400:1@lid',
+      groups: lidGroupsMap,
+      onRelay: async (jid, _msg, opts) => {
+        lidRelayAttempts += 1;
+        assert.equal(opts.useUserDevicesCache, lidRelayAttempts === 1, 'Retry must bypass userDevicesCache');
+        assert.equal(opts.useCachedGroupMetadata, lidRelayAttempts === 1, 'Retry must refresh group metadata');
+        const msgId = opts.messageId!;
+        setImmediate(() =>
+          whatsappBot.handleServerMessageAck({
+            attrs: lidRelayAttempts === 1 ? { id: msgId, from: jid, error: '479' } : { id: msgId, from: jid },
+          })
+        );
+      },
+    });
+
+    const botPriv = whatsappBot as unknown as {
+      sock: WASocket | null;
+      state: string;
+      connectedUser: { id: string; name: string } | null;
+      activeKeyStore: ReturnType<typeof createFastSignalKeyStore> | null;
+      groupMetadataCache: Map<string, unknown>;
+    };
+    botPriv.sock = lidSock;
+    botPriv.state = 'connected';
+    botPriv.connectedUser = { id: '5511999990000:1@s.whatsapp.net', name: 'Bot LID' };
+    botPriv.activeKeyStore = fastKeysHandle;
+    botPriv.groupMetadataCache.clear();
+    configStore.setTargetGroup(lidGroupJid, 'Grupo LID Oficial');
+
+    let lidConfirmed = false;
+    await whatsappBot.sendStickerToGroup(
+      lidGroupJid,
+      staticSticker.webpBuffer,
+      null,
+      undefined,
+      false,
+      0,
+      undefined,
+      false,
+      'job_lid_479_retry',
+      () => {
+        lidConfirmed = true;
+      }
+    );
+    assert.equal(lidRelayAttempts, 2, 'LID group 479 must clear keys and retry');
+    assert.equal(lidConfirmed, true, 'LID group delivery must confirm after ACK');
+    assert.equal(
+      backingSenderKeys.has(`${lidGroupJid}::100200300400::1`),
+      false,
+      'Stale group sender-key must be purged on retry'
+    );
+    assert.equal(
+      backingSenderKeys.has('unrelated_group@g.us::100200300400::1'),
+      true,
+      'Other groups sender-keys must remain intact'
+    );
+    assert.equal(backingSenderMemory.has(lidGroupJid), false, 'Group sender-key-memory must be purged on retry');
+    fastKeysHandle.destroy();
+    botPriv.activeKeyStore = null;
+    console.log('PASS Test 8');
+
+    console.log('\nALL 8 TESTS PASSED SUCCESSFULLY!');
   } finally {
     const botCleanup = whatsappBot as unknown as { sock: WASocket | null; state: string; connectedUser: unknown };
     botCleanup.sock = null;

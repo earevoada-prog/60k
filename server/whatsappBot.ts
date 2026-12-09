@@ -327,8 +327,10 @@ function extractGroupInviteCode(rawInput: string): string {
   return candidate;
 }
 
-function isCredsAuthenticated(creds?: { registered?: boolean; me?: { id?: string } } | null): boolean {
-  return Boolean(creds?.me?.id || creds?.registered);
+export function isCredsAuthenticated(
+  creds?: { registered?: boolean; me?: { id?: string }; account?: unknown } | null
+): boolean {
+  return Boolean(creds?.registered || (creds?.me?.id && creds?.account));
 }
 
 function unwrapMessage(m: proto.IMessage | null | undefined): proto.IMessage | null {
@@ -635,8 +637,11 @@ class WhatsAppBotManager extends EventEmitter {
   private reconnectAttempts = 0;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private healthInterval: NodeJS.Timeout | null = null;
+  private healthStartTimer: NodeJS.Timeout | null = null;
   private manualDisconnect = false;
   private logs: ActivityLog[] = [];
+  private recentBaileysLogs = new Map<string, number>();
+  private ignoredCmdLogAt = new Map<string, number>();
   private isStarting = false;
   private activeConnectResolver: (() => void) | null = null;
   private senderCooldowns = new Map<string, number>();
@@ -935,7 +940,24 @@ class WhatsAppBotManager extends EventEmitter {
       }
     }
     if (this.activeKeyStore) {
-      this.activeKeyStore.keys.set({ 'sender-key-memory': { [jid]: null } });
+      const senderKeyDeletes: Record<string, null> = {};
+      if (typeof this.activeKeyStore.keys.listIds === 'function') {
+        try {
+          for await (const keyId of this.activeKeyStore.keys.listIds('sender-key')) {
+            if (keyId === jid || keyId.startsWith(`${jid}::`)) {
+              senderKeyDeletes[keyId] = null;
+            }
+          }
+        } catch {
+          // Ignore listIds error and still reset sender-key-memory below
+        }
+      }
+      await Promise.resolve(
+        this.activeKeyStore.keys.set({
+          'sender-key-memory': { [jid]: null },
+          ...(Object.keys(senderKeyDeletes).length > 0 ? { 'sender-key': senderKeyDeletes } : {}),
+        })
+      ).catch(() => {});
       await this.activeKeyStore.flush().catch(() => {});
     }
   }
@@ -1225,6 +1247,79 @@ class WhatsAppBotManager extends EventEmitter {
     this.userDevicesCache.reload();
   }
 
+  private createBaileysLogger(): Parameters<typeof makeWASocket>[0]['logger'] {
+    const sink = {
+      write: (chunk: string) => {
+        const lines = chunk.split('\n');
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          try {
+            const parsed = JSON.parse(line) as {
+              level?: number;
+              msg?: string;
+              err?: { message?: string } | string;
+              jid?: string;
+              statusCode?: number;
+              failedCount?: number;
+            };
+            const numLevel = Number(parsed.level || 0);
+            if (numLevel < 40) continue;
+            const logLevel: ActivityLog['level'] = numLevel >= 50 ? 'error' : 'warn';
+            const errText =
+              typeof parsed.err === 'string'
+                ? parsed.err
+                : parsed.err?.message || '';
+            const details = [
+              parsed.msg || 'Evento Baileys',
+              parsed.jid ? `jid=${parsed.jid}` : '',
+              parsed.failedCount ? `falhas=${parsed.failedCount}` : '',
+              errText ? `detalhe=${errText}` : '',
+            ]
+              .filter(Boolean)
+              .join(' · ')
+              .slice(0, 180);
+
+            const now = Date.now();
+            this.pruneExpiredMap(this.recentBaileysLogs, now, 100);
+            if ((this.recentBaileysLogs.get(details) || 0) > now) continue;
+            this.recentBaileysLogs.set(details, now + 5000);
+
+            if (logLevel === 'error') {
+              console.error('[Baileys]', details);
+            } else {
+              console.warn('[Baileys]', details);
+            }
+            this.addLog(logLevel, `[WhatsApp] ${details}`);
+          } catch {
+            // Ignore non-JSON pino lines
+          }
+        }
+      },
+    };
+    return pino({ level: 'warn' }, sink) as unknown as Parameters<typeof makeWASocket>[0]['logger'];
+  }
+
+  private async closeActiveSocket(): Promise<void> {
+    const oldSock = this.sock;
+    this.sock = null;
+    if (oldSock) {
+      try {
+        await Promise.race([
+          Promise.resolve(oldSock.end(undefined)),
+          new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+        ]);
+      } catch {
+        // Ignore close errors
+      }
+    }
+    await this.flushAuthKeys();
+    if (this.activeKeyStore) {
+      this.activeKeyStore.destroy();
+      this.activeKeyStore = null;
+    }
+  }
+
   addLog(level: ActivityLog['level'], message: string, groupName?: string): void {
     const entry: ActivityLog = {
       id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -1399,6 +1494,7 @@ class WhatsAppBotManager extends EventEmitter {
             type: 'get',
             xmlns: 'w:p',
           },
+          content: [{ tag: 'ping', attrs: {} }],
         }),
         new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout de ping')), 5000)),
       ]);
@@ -1418,7 +1514,14 @@ class WhatsAppBotManager extends EventEmitter {
 
   private startHealthMonitor(): void {
     this.stopHealthMonitor();
-    this.measureConnectionHealth().catch(() => {});
+    // Wait briefly after `open` so Baileys finishes post-login LID migration and init queries first
+    this.healthStartTimer = setTimeout(() => {
+      this.healthStartTimer = null;
+      if (this.state === 'connected' && this.sock && this.activeWorkers === 0) {
+        this.measureConnectionHealth().catch(() => {});
+      }
+    }, 10000);
+    this.healthStartTimer.unref();
     this.healthInterval = setInterval(() => {
       if (this.activeWorkers === 0) {
         this.measureConnectionHealth().catch(() => {});
@@ -1428,6 +1531,10 @@ class WhatsAppBotManager extends EventEmitter {
   }
 
   private stopHealthMonitor(): void {
+    if (this.healthStartTimer) {
+      clearTimeout(this.healthStartTimer);
+      this.healthStartTimer = null;
+    }
     if (this.healthInterval) {
       clearInterval(this.healthInterval);
       this.healthInterval = null;
@@ -1651,28 +1758,17 @@ class WhatsAppBotManager extends EventEmitter {
     try {
       ensureDirs();
       this.stopHealthMonitor();
-      await this.flushAuthKeys();
-      if (this.activeKeyStore) {
-        this.activeKeyStore.destroy();
-        this.activeKeyStore = null;
-      }
-      if (this.sock) {
-        try {
-          this.sock.end(undefined);
-        } catch {
-          // Ignore close error
-        }
-        this.sock = null;
-      }
+      await this.closeActiveSocket();
 
       // If previous attempt left unauthenticated creds (aborted QR or pairing), wipe cleanly so keys match.
-      // Note: QR pairing sets creds.me.id (and account) before creds.registered, so check both!
+      // Note: QR pairing sets creds.me.id AND creds.account before creds.registered; pairing-code sets only me.id.
       const credsPath = path.join(AUTH_DIR, 'creds.json');
       if (fs.existsSync(credsPath)) {
         try {
           const rawCreds = JSON.parse(fs.readFileSync(credsPath, 'utf-8')) as {
             registered?: boolean;
             me?: { id?: string };
+            account?: unknown;
           };
           if (!isCredsAuthenticated(rawCreds)) {
             this.wipeAuthFiles();
@@ -1706,12 +1802,13 @@ class WhatsAppBotManager extends EventEmitter {
           creds: authState.creds,
           keys: fastKeyStore.keys,
         },
-        logger: pino({ level: 'silent' }) as unknown as Parameters<typeof makeWASocket>[0]['logger'],
+        logger: this.createBaileysLogger(),
         browser: Browsers.ubuntu('Chrome'),
         printQRInTerminal: false,
         syncFullHistory: false,
-        shouldSyncHistoryMessage: () => false,
-        fireInitQueries: false,
+        shouldSyncHistoryMessage: ({ syncType }) =>
+          syncType !== proto.HistorySync.HistorySyncType.FULL,
+        fireInitQueries: true,
         markOnlineOnConnect: false,
         generateHighQualityLinkPreview: false,
         defaultQueryTimeoutMs: 45000,
@@ -1804,12 +1901,15 @@ class WhatsAppBotManager extends EventEmitter {
                 this.lastDisconnectReason = `Erro ao gerar código para +${cleanPairingDigits}: ${msg}`;
                 this.state = 'disconnected';
                 this.pairingCode = null;
+                this.sock = null;
                 try {
-                  sock.end(undefined);
+                  await Promise.race([
+                    Promise.resolve(sock.end(undefined)),
+                    new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+                  ]);
                 } catch {
                   // Ignore
                 }
-                this.sock = null;
                 this.emit('update', this.getSnapshot());
                 markPromptReady();
               }
@@ -1866,6 +1966,10 @@ class WhatsAppBotManager extends EventEmitter {
           const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } })?.output?.statusCode;
           const loggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
           const restartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
+          const connectionReplaced =
+            statusCode === DisconnectReason.connectionReplaced || statusCode === 440;
+          const multideviceMismatch =
+            statusCode === DisconnectReason.multideviceMismatch || statusCode === 411;
           this.connectedUser = null;
           this.connectedAt = null;
           this.socketLatencyMs = null;
@@ -1882,12 +1986,28 @@ class WhatsAppBotManager extends EventEmitter {
             return;
           }
 
-          if (loggedOut) {
+          if (loggedOut || multideviceMismatch) {
             this.state = 'disconnected';
             this.connectionQuality = 'offline';
-            this.lastDisconnectReason = 'Sessão desconectada no celular (Logged Out). Escaneie novamente.';
+            this.reconnectAttempts = 0;
+            this.lastDisconnectReason = multideviceMismatch
+              ? 'Sessão incompatível com multidevice (411). Gere um novo QR Code.'
+              : 'Sessão desconectada no celular (Logged Out). Escaneie novamente.';
             this.addLog('warn', 'Sessão encerrada no aparelho. Limpando credenciais antigas.');
             this.wipeAuthFiles();
+            this.emit('update', this.getSnapshot());
+            markPromptReady();
+            return;
+          }
+
+          if (connectionReplaced) {
+            this.state = 'disconnected';
+            this.connectionQuality = 'offline';
+            this.reconnectAttempts = 0;
+            this.lastDisconnectReason =
+              'Conexão substituída por outro acesso ou sessão ativa (440). Clique em Conectar para retomar ou gere novo QR.';
+            this.addLog('warn', this.lastDisconnectReason);
+            await this.flushAuthKeys();
             this.emit('update', this.getSnapshot());
             markPromptReady();
             return;
@@ -2292,19 +2412,7 @@ class WhatsAppBotManager extends EventEmitter {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    await this.flushAuthKeys();
-    if (this.activeKeyStore) {
-      this.activeKeyStore.destroy();
-      this.activeKeyStore = null;
-    }
-    if (this.sock) {
-      try {
-        this.sock.end(undefined);
-      } catch {
-        // Ignore
-      }
-      this.sock = null;
-    }
+    await this.closeActiveSocket();
     this.state = 'disconnected';
     this.connectionQuality = 'offline';
     this.socketLatencyMs = null;
@@ -2333,24 +2441,33 @@ class WhatsAppBotManager extends EventEmitter {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    const oldSock = this.sock;
+    this.sock = null;
+    if (oldSock) {
+      try {
+        await Promise.race([
+          oldSock.logout(),
+          new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+        ]);
+      } catch {
+        // Ignore logout error
+      }
+      try {
+        await Promise.race([
+          Promise.resolve(oldSock.end(undefined)),
+          new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+        ]);
+      } catch {
+        // Ignore close error
+      }
+    }
     await this.flushAuthKeys();
     if (this.activeKeyStore) {
       this.activeKeyStore.destroy();
       this.activeKeyStore = null;
     }
-    if (this.sock) {
-      try {
-        await this.sock.logout();
-      } catch {
-        // Ignore
-      }
-      this.sock = null;
-    }
     this.wipeAuthFiles();
-    this.groupMetadataCache.clear();
-    this.inFlightGroupMetadata.clear();
     this.groupSendChains.clear();
-    this.userDevicesCache.flushAll();
     this.state = 'disconnected';
     this.connectionQuality = 'offline';
     this.socketLatencyMs = null;
@@ -2369,6 +2486,10 @@ class WhatsAppBotManager extends EventEmitter {
         fs.rmSync(path.join(AUTH_DIR, file), { recursive: true, force: true });
       }
     }
+    this.groupMetadataCache.clear();
+    this.inFlightGroupMetadata.clear();
+    this.userDevicesCache.flushAll();
+    this.recentMessages.clear();
   }
 
   private async flushGroupWelcome(sock: WASocket, groupJid: string): Promise<void> {
@@ -2519,7 +2640,13 @@ class WhatsAppBotManager extends EventEmitter {
           throw err;
         }
 
-        // Strict group filter re-check + cache purge before retry
+        this.addLog(
+          'warn',
+          `Entrega no grupo falhou (${errMsg}); renovando chaves de grupo e dispositivos antes de reenviar.`,
+          initialMeta.subject || jid
+        );
+
+        // Strict group filter re-check + cache/sender-key purge before retry
         await this.clearGroupDeliveryCaches(jid, initialMeta);
         const verified = await this.verifyTargetGroupAccess(this.sock!, jid, true);
         await this.clearGroupDeliveryCaches(jid, verified.meta);
@@ -2745,8 +2872,6 @@ class WhatsAppBotManager extends EventEmitter {
     if (!rawText) return;
 
     const cfg = configStore.get();
-    if (cfg.targetGroupJid && jid !== cfg.targetGroupJid) return;
-
     const matchedPrefix = rawText.startsWith(cfg.prefix)
       ? cfg.prefix
       : rawText.startsWith('/')
@@ -2769,10 +2894,32 @@ class WhatsAppBotManager extends EventEmitter {
       return;
     }
 
+    const logIgnoredCommandOnce = (key: string, msgText: string) => {
+      const nowLog = Date.now();
+      this.pruneExpiredMap(this.ignoredCmdLogAt, nowLog, 100);
+      if ((this.ignoredCmdLogAt.get(key) || 0) > nowLog) return;
+      this.ignoredCmdLogAt.set(key, nowLog + 30000);
+      this.addLog('warn', msgText);
+    };
+
+    if (cfg.targetGroupJid && jid !== cfg.targetGroupJid) {
+      logIgnoredCommandOnce(
+        `wrong_group:${jid}`,
+        `Comando "${matchedPrefix}${cmd}" recebido no grupo ${jid}, mas o bot está travado em ${cfg.targetGroupName || cfg.targetGroupJid}.`
+      );
+      return;
+    }
+
     // Zero-latency group lookup from memory (no network groupMetadata call per command!)
     let group = cfg.groups.find((g) => g.jid === jid);
     if (!group) {
-      if (!cfg.autoRegisterGroups && !isActivateCmd) return;
+      if (!cfg.autoRegisterGroups && !isActivateCmd) {
+        logIgnoredCommandOnce(
+          `unregistered:${jid}`,
+          `Comando "${matchedPrefix}${cmd}" ignorado no grupo ${jid}: grupo não registrado/ativado no painel.`
+        );
+        return;
+      }
       group = configStore.upsertGroup(jid, jid.replace('@g.us', ''));
       // Refresh real group name in background without delaying the command
       sock
@@ -2800,7 +2947,13 @@ class WhatsAppBotManager extends EventEmitter {
       return;
     }
 
-    if (!group.enabled) return;
+    if (!group.enabled) {
+      logIgnoredCommandOnce(
+        `paused:${jid}`,
+        `Comando "${matchedPrefix}${cmd}" ignorado porque o grupo "${group.name}" está pausado no painel.`
+      );
+      return;
+    }
 
     if (isMenuCmd) {
       const menuText = [
