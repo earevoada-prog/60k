@@ -20,6 +20,7 @@ export function CommandsTab({ adminToken, data, onStateUpdate }: CommandsTabProp
   const [stickerCmds, setStickerCmds] = useState(config.commands.sticker.join(', '));
   const [menuCmds, setMenuCmds] = useState(config.commands.menu.join(', '));
   const [activateCmds, setActivateCmds] = useState(config.commands.activate.join(', '));
+  const [banCmds, setBanCmds] = useState((config.commands.ban || ['ban', 'banir', 'kick']).join(', '));
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -55,6 +56,7 @@ export function CommandsTab({ adminToken, data, onStateUpdate }: CommandsTabProp
           sticker: parseList(stickerCmds),
           menu: parseList(menuCmds),
           activate: parseList(activateCmds),
+          ban: parseList(banCmds),
         },
       });
       onStateUpdate(next);
@@ -211,6 +213,19 @@ export function CommandsTab({ adminToken, data, onStateUpdate }: CommandsTabProp
               type="text"
               value={activateCmds}
               onChange={(e) => setActivateCmds(e.target.value)}
+              className="w-full px-3 py-2 text-sm font-mono bg-[#09090B] border border-zinc-800 rounded-lg text-zinc-100 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
+            />
+          </div>
+
+          <div className="md:col-span-2">
+            <label className="block text-xs font-medium text-zinc-300 mb-1.5" htmlFor="cmd-ban">
+              4. !ban — Remover membro do grupo (somente ADM, funciona em qualquer grupo)
+            </label>
+            <input
+              id="cmd-ban"
+              type="text"
+              value={banCmds}
+              onChange={(e) => setBanCmds(e.target.value)}
               className="w-full px-3 py-2 text-sm font-mono bg-[#09090B] border border-zinc-800 rounded-lg text-zinc-100 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
             />
           </div>

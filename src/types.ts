@@ -18,6 +18,7 @@ export interface CommandConfig {
   sticker: string[];
   menu: string[];
   activate: string[];
+  ban: string[];
 }
 
 export interface OptimizationConfig {

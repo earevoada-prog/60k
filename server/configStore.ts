@@ -18,6 +18,7 @@ export interface CommandConfig {
   sticker: string[];
   menu: string[];
   activate: string[];
+  ban: string[];
 }
 
 export interface OptimizationConfig {
@@ -101,6 +102,7 @@ export const DEFAULT_CONFIG: BotConfig = {
     sticker: ['fig', 'f', 's', 'gif'],
     menu: ['menu', 'ajuda'],
     activate: ['ativar', 'grupo'],
+    ban: ['ban', 'banir', 'kick'],
   },
   optimization: {
     maxDurationSec: 10,
@@ -247,6 +249,7 @@ export class ConfigStore {
         activate: parsed.commands?.activate?.length
           ? parsed.commands.activate
           : DEFAULT_CONFIG.commands.activate,
+        ban: parsed.commands?.ban?.length ? parsed.commands.ban : DEFAULT_CONFIG.commands.ban,
       },
       optimization: (() => {
         return {
@@ -414,6 +417,7 @@ export class ConfigStore {
         activate: patch.commands?.activate?.length
           ? patch.commands.activate
           : this.config.commands.activate,
+        ban: patch.commands?.ban?.length ? patch.commands.ban : this.config.commands.ban,
       },
       optimization: {
         ...this.config.optimization,

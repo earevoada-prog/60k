@@ -472,6 +472,20 @@ function extractQuotedText(msg: WAMessage): string {
   return extractTextFromProto(quoted);
 }
 
+function extractMessageContextInfo(msg: WAMessage): proto.IContextInfo | null {
+  const m = unwrapMessage(msg.message);
+  if (!m) return null;
+  return (
+    m.extendedTextMessage?.contextInfo ||
+    m.imageMessage?.contextInfo ||
+    m.videoMessage?.contextInfo ||
+    m.documentMessage?.contextInfo ||
+    m.ptvMessage?.contextInfo ||
+    m.stickerMessage?.contextInfo ||
+    null
+  );
+}
+
 const execFileAsync = promisify(execFile);
 const SILENT_PINO = pino({ level: 'silent' }) as unknown as Parameters<typeof makeWASocket>[0]['logger'];
 
@@ -877,6 +891,7 @@ class WhatsAppBotManager extends EventEmitter {
   private webJobs = new Map<string, PublicWebJobStatus>();
   private webIpCooldowns = new Map<string, number>();
   private processedWaMsgIds = new Map<string, number>();
+  private botSentMsgIds = new Map<string, number>();
   private recentRequesterStickers = new Map<string, number>();
   private recentGroupSources = new Map<string, number>();
   private recentSentOutputHashes = new Map<string, number>();
@@ -1067,6 +1082,69 @@ class WhatsAppBotManager extends EventEmitter {
       }
     }
     return { isMember: false, isAdmin: false };
+  }
+
+  private findGroupParticipant(
+    meta: GroupMetadata | null | undefined,
+    candidateIds: Array<string | null | undefined>,
+    allowBrazilPhoneFallback = false
+  ): {
+    id: string;
+    jid?: string;
+    lid?: string;
+    phoneNumber?: string;
+    admin?: string | null;
+  } | null {
+    if (!meta || !Array.isArray(meta.participants) || meta.participants.length === 0) {
+      return null;
+    }
+    const rawSet = new Set<string>();
+    const userSet = new Set<string>();
+    for (const raw of candidateIds) {
+      if (!raw || typeof raw !== 'string') continue;
+      const trimmed = raw.trim().toLowerCase();
+      if (!trimmed) continue;
+      rawSet.add(trimmed);
+      const userPart = this.extractJidUserPart(trimmed);
+      if (userPart) {
+        userSet.add(userPart);
+        if (allowBrazilPhoneFallback && /^55\d{10,11}$/.test(userPart)) {
+          if (userPart.length === 13 && userPart[4] === '9') {
+            userSet.add(userPart.slice(0, 4) + userPart.slice(5));
+          } else if (userPart.length === 12) {
+            userSet.add(userPart.slice(0, 4) + '9' + userPart.slice(4));
+          }
+        }
+      }
+    }
+    if (rawSet.size === 0 && userSet.size === 0) return null;
+
+    for (const rawParticipant of meta.participants) {
+      const p = rawParticipant as {
+        id?: string;
+        jid?: string;
+        lid?: string;
+        phoneNumber?: string;
+        admin?: string | null;
+      };
+      if (!p.id) continue;
+      const fields = [p.id, p.jid, p.lid, p.phoneNumber];
+      for (const f of fields) {
+        if (!f || typeof f !== 'string') continue;
+        const lower = f.trim().toLowerCase();
+        const userPart = this.extractJidUserPart(lower);
+        if (rawSet.has(lower) || (userPart && userSet.has(userPart))) {
+          return {
+            id: p.id,
+            jid: p.jid,
+            lid: p.lid,
+            phoneNumber: p.phoneNumber,
+            admin: p.admin ?? null,
+          };
+        }
+      }
+    }
+    return null;
   }
 
   async verifyTargetGroupAccess(
@@ -3324,14 +3402,254 @@ class WhatsAppBotManager extends EventEmitter {
     return { sentAudio: false };
   }
 
+  private async handleBanCommand(
+    sock: WASocket,
+    jid: string,
+    msg: WAMessage,
+    matchedPrefix: string,
+    cmd: string,
+    restText: string
+  ): Promise<void> {
+    const replyBan = async (text: string, mentions?: string[]) => {
+      await this.withGroupSendLock(jid, async () => {
+        const sent = await sock.sendMessage(
+          jid,
+          { text, ...(mentions && mentions.length > 0 ? { mentions } : {}) },
+          { quoted: msg, useCachedGroupMetadata: true }
+        );
+        const sentId = (sent as { key?: { id?: string } } | undefined)?.key?.id;
+        if (sentId) {
+          const nowSent = Date.now();
+          this.pruneExpiredMap(this.botSentMsgIds, nowSent, 500);
+          this.botSentMsgIds.set(`${jid}:${sentId}`, nowSent + 2 * 60 * 1000);
+        }
+      }).catch(() => {});
+    };
+
+    let meta = await this.getCachedGroupMetadata(jid, true);
+    if (!meta && typeof sock.groupFetchAllParticipating === 'function') {
+      const allGroups = await sock.groupFetchAllParticipating().catch(() => null);
+      if (allGroups && allGroups[jid]) {
+        meta = allGroups[jid];
+        this.setCachedGroupMetadata(meta);
+      }
+    }
+    if (!meta) {
+      meta = await this.getCachedGroupMetadata(jid, false);
+    }
+    if (!meta) {
+      await replyBan('Não foi possível consultar os participantes deste grupo agora. Tente novamente em instantes.');
+      return;
+    }
+
+    const botIds = this.getBotUserIdentifiers(sock);
+    const botMembership = this.isBotParticipantInGroup(sock, meta);
+    const senderKey = msg.key as {
+      participant?: string | null;
+      participantAlt?: string | null;
+      fromMe?: boolean | null;
+    };
+    const senderIds = new Set<string>();
+    let senderIsAdmin = false;
+
+    if (senderKey.fromMe) {
+      for (const id of botIds) senderIds.add(id);
+      senderIsAdmin = botMembership.isAdmin;
+    } else {
+      const senderCandidates = [senderKey.participant, senderKey.participantAlt];
+      for (const c of senderCandidates) {
+        const up = this.extractJidUserPart(c);
+        if (up) senderIds.add(up);
+      }
+      const senderParticipant = this.findGroupParticipant(meta, senderCandidates);
+      if (senderParticipant) {
+        for (const f of [
+          senderParticipant.id,
+          senderParticipant.jid,
+          senderParticipant.lid,
+          senderParticipant.phoneNumber,
+        ]) {
+          const up = this.extractJidUserPart(f);
+          if (up) senderIds.add(up);
+        }
+        senderIsAdmin = senderParticipant.admin === 'admin' || senderParticipant.admin === 'superadmin';
+      }
+    }
+
+    if (!senderIsAdmin) {
+      this.addLog(
+        'warn',
+        `Comando ${matchedPrefix}${cmd} recusado: "${resolveRequesterLabel(msg)}" não é ADM do grupo.`,
+        meta.subject || jid
+      );
+      await replyBan(`Apenas administradores (ADM) do grupo podem usar *${matchedPrefix}${cmd}*.`);
+      return;
+    }
+
+    if (!botMembership.isAdmin) {
+      this.addLog(
+        'warn',
+        `Comando ${matchedPrefix}${cmd} recusado: o bot ainda não é ADM neste grupo.`,
+        meta.subject || jid
+      );
+      await replyBan(
+        'Não consigo remover ninguém porque eu ainda não sou ADM deste grupo. Me promova a administrador primeiro.'
+      );
+      return;
+    }
+
+    const ctx = extractMessageContextInfo(msg);
+    const mentionedJids = Array.isArray(ctx?.mentionedJid)
+      ? ctx.mentionedJid.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      : [];
+
+    const targetQueries: Array<{ candidates: string[]; phoneFallback: boolean }> = [];
+    if (mentionedJids.length > 0) {
+      for (const mJid of mentionedJids) {
+        targetQueries.push({ candidates: [mJid], phoneFallback: false });
+      }
+    } else {
+      const typedNumbers: string[] = [];
+      for (const match of restText.matchAll(/(?:^|[\s@+])(\d{8,15})(?=$|[\s,.;:!?)])/g)) {
+        if (match[1]) typedNumbers.push(match[1]);
+      }
+      if (typedNumbers.length > 0) {
+        for (const digits of typedNumbers) {
+          targetQueries.push({
+            candidates: [digits, `${digits}@s.whatsapp.net`],
+            phoneFallback: true,
+          });
+        }
+      } else {
+        const quotedCandidates = [
+          ctx?.participant,
+          (ctx as { participantAlt?: string } | null)?.participantAlt,
+        ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+        if (quotedCandidates.length > 0) {
+          targetQueries.push({ candidates: quotedCandidates, phoneFallback: false });
+        }
+      }
+    }
+
+    if (targetQueries.length === 0) {
+      await replyBan(
+        `Para banir alguém, marque a pessoa com *@* (ex: *${matchedPrefix}${cmd} @pessoa*) ou responda a uma mensagem dela com *${matchedPrefix}${cmd}*.`
+      );
+      return;
+    }
+
+    const targetsToRemove: string[] = [];
+    const seenTargetJids = new Set<string>();
+    const blockedReasons: string[] = [];
+
+    for (const q of targetQueries) {
+      const matched = this.findGroupParticipant(meta, q.candidates, q.phoneFallback);
+      if (!matched) {
+        blockedReasons.push('Essa pessoa não está na lista de participantes deste grupo.');
+        continue;
+      }
+
+      const targetIds = [matched.id, matched.jid, matched.lid, matched.phoneNumber]
+        .map((f) => this.extractJidUserPart(f))
+        .filter(Boolean);
+
+      if (targetIds.some((id) => botIds.has(id))) {
+        blockedReasons.push('Não posso remover a mim mesmo do grupo.');
+        continue;
+      }
+      if (targetIds.some((id) => senderIds.has(id))) {
+        blockedReasons.push('Você não pode remover a si mesmo do grupo.');
+        continue;
+      }
+      if (matched.admin === 'superadmin') {
+        blockedReasons.push('Não é possível remover o dono (criador) do grupo.');
+        continue;
+      }
+      if (!seenTargetJids.has(matched.id)) {
+        seenTargetJids.add(matched.id);
+        targetsToRemove.push(matched.id);
+      }
+    }
+
+    if (targetsToRemove.length === 0) {
+      await replyBan(blockedReasons[0] || 'Não foi possível identificar nenhum participante válido para banir.');
+      return;
+    }
+
+    try {
+      const results = await Promise.race([
+        sock.groupParticipantsUpdate(jid, targetsToRemove, 'remove'),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Tempo limite ao remover participante do grupo.')), 15000)
+        ),
+      ]);
+
+      const removedJids: string[] = [];
+      const failedCodes: string[] = [];
+
+      if (Array.isArray(results) && results.length > 0) {
+        for (const item of results) {
+          const st = String(item?.status || '200').trim();
+          const affectedJid = item?.jid || targetsToRemove[0];
+          if (st === '200' || st === '201') {
+            removedJids.push(affectedJid);
+          } else {
+            failedCodes.push(st);
+          }
+        }
+      } else {
+        removedJids.push(...targetsToRemove);
+      }
+
+      if (removedJids.length > 0) {
+        this.groupMetadataCache.delete(jid);
+        const removedLabels = removedJids
+          .map((rJid) => `@${this.extractJidUserPart(rJid)}`)
+          .join(', ');
+        this.addLog(
+          'info',
+          `Participante(s) removido(s) via ${matchedPrefix}${cmd} por ${resolveRequesterLabel(msg)}: ${removedLabels}`,
+          meta.subject || jid
+        );
+        const confirmationText =
+          removedJids.length === 1
+            ? `✅ ${removedLabels} foi removido(a) do grupo.`
+            : `✅ ${removedLabels} foram removidos do grupo.`;
+        await replyBan(confirmationText, removedJids);
+        return;
+      }
+
+      const firstCode = failedCodes[0] || '';
+      if (firstCode === '401' || firstCode === '403') {
+        await replyBan('O WhatsApp recusou a remoção (sem permissão). Confirme se o bot é ADM do grupo.');
+      } else if (firstCode === '404') {
+        await replyBan('Essa pessoa já saiu ou não está mais neste grupo.');
+      } else if (firstCode === '406' || firstCode === '409') {
+        await replyBan('Não foi possível remover este participante (pode ser o criador do grupo).');
+      } else {
+        await replyBan(
+          `Não foi possível concluir o banimento${firstCode ? ` (código ${firstCode})` : ''}.`
+        );
+      }
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err || 'Erro ao remover participante');
+      this.addLog('error', `Falha ao executar ${matchedPrefix}${cmd}: ${errMsg}`, meta.subject || jid);
+      await replyBan(`Erro ao tentar remover do grupo: ${errMsg}`);
+    }
+  }
+
   private async handleIncomingMessage(sock: WASocket, msg: WAMessage): Promise<void> {
     const jid = msg.key.remoteJid;
-    if (!jid || msg.key.fromMe || !msg.message) return;
+    if (!jid || !msg.message) return;
 
     const waMsgId = msg.key.id;
     if (waMsgId) {
       const waMsgKey = `${jid}:${waMsgId}`;
       const msgNow = Date.now();
+      this.pruneExpiredMap(this.botSentMsgIds, msgNow, 500);
+      if (msg.key.fromMe && (this.botSentMsgIds.get(waMsgKey) || 0) > msgNow) {
+        return;
+      }
       this.pruneExpiredMap(this.processedWaMsgIds, msgNow, 1500);
       if ((this.processedWaMsgIds.get(waMsgKey) || 0) > msgNow) {
         return;
@@ -3341,6 +3659,7 @@ class WhatsAppBotManager extends EventEmitter {
 
     // Optional background cleanup for incoming private messages (never responds or slows down groups)
     if (this.isPrivateDmJid(jid)) {
+      if (msg.key.fromMe) return;
       const cfg = configStore.get();
       if (cfg.clearPrivateChatsOnMessage) {
         const inner = unwrapMessage(msg.message);
@@ -3351,7 +3670,7 @@ class WhatsAppBotManager extends EventEmitter {
       return;
     }
 
-    // Strictly Group-Only and exclusively locked to synced target group (when configured)
+    // Strictly Group-Only
     if (!jid.endsWith('@g.us')) return;
 
     const rawText = extractMessageText(msg);
@@ -3370,6 +3689,19 @@ class WhatsAppBotManager extends EventEmitter {
     const parts = gluedMatch ? [gluedMatch[1], gluedMatch[2]] : withoutPrefix.split(/\s+/);
     const cmd = (parts[0] || '').toLowerCase();
     if (!cmd) return;
+
+    const banCommands = Array.isArray(cfg.commands.ban) && cfg.commands.ban.length > 0
+      ? cfg.commands.ban
+      : ['ban', 'banir', 'kick'];
+    const isBanCmd = banCommands.includes(cmd);
+
+    // !ban works in ANY group where the sender and bot are admins (even outside targetGroupJid)
+    if (isBanCmd) {
+      await this.handleBanCommand(sock, jid, msg, matchedPrefix, cmd, parts.slice(1).join(' '));
+      return;
+    }
+
+    if (msg.key.fromMe) return;
 
     const isActivateCmd = cfg.commands.activate.includes(cmd);
     const isMenuCmd = cfg.commands.menu.includes(cmd);
@@ -3447,6 +3779,7 @@ class WhatsAppBotManager extends EventEmitter {
         '',
         `• *${cfg.prefix}${cfg.commands.audioSticker[0]}* ou */${cfg.commands.audioSticker[0]}* (+ vídeo ou link) → Figurinha de vídeo *com áudio*`,
         `• *${cfg.prefix}${cfg.commands.sticker[0]}* ou */${cfg.commands.sticker[0]}* (+ foto, GIF, vídeo ou link) → Figurinha normal, GIF ou foto`,
+        `• *${cfg.prefix}${cfg.commands.ban?.[0] || 'ban'} @pessoa* → Banir participante do grupo (somente ADM)`,
         `• *${cfg.prefix}${cfg.commands.menu[0]}* → Ver esta ajuda`,
         '',
         'Links aceitos: *Instagram*, *TikTok* e *X (Twitter)*.',

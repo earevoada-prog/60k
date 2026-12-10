@@ -91,6 +91,12 @@ function createFakeSocket(options: {
   groups: Record<string, GroupMetadata>;
   inviteGroups?: Record<string, GroupMetadata>;
   onAcceptInvite?: (code: string) => Promise<string>;
+  onParticipantsUpdate?: (
+    jid: string,
+    participants: string[],
+    action: string
+  ) => Promise<Array<{ status: string; jid: string }>>;
+  onSendMessage?: (jid: string, content: { text?: string; mentions?: string[] }) => Promise<void>;
   onRelay: (
     jid: string,
     message: proto.IMessage,
@@ -132,6 +138,18 @@ function createFakeSocket(options: {
       throw new Error('approval-required');
     },
     groupInviteCode: async () => 'TESTCODE123456',
+    groupParticipantsUpdate: async (jid: string, participants: string[], action: string) => {
+      if (options.onParticipantsUpdate) {
+        return options.onParticipantsUpdate(jid, participants, action);
+      }
+      return participants.map((p) => ({ status: '200', jid: p }));
+    },
+    sendMessage: async (jid: string, content: { text?: string; mentions?: string[] }) => {
+      if (options.onSendMessage) {
+        await options.onSendMessage(jid, content);
+      }
+      return { key: { remoteJid: jid, id: `BOT_SENT_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, fromMe: true } };
+    },
     waUploadToServer: async (
       _stream: unknown,
       _opts: unknown
@@ -1227,7 +1245,172 @@ async function main() {
     }
     console.log('PASS Test 11');
 
-    console.log('\nALL 11 TESTS PASSED SUCCESSFULLY!');
+    // =========================================================================
+    // TEST 12: Admin-Only !ban Command Across Any Group (Including Unregistered & LID)
+    // =========================================================================
+    console.log('Running Test 12: Admin-only !ban across any group (mention, reply, fromMe, LID, safety guards)...');
+    const banGroup2Jid = '120363000000555999@g.us';
+    const creatorLid = '700100200300@lid';
+    const adminLid = '800100200300@lid';
+    const memberLid = '300100200300@lid';
+    const target1Lid = '400100200300@lid';
+    const target2Lid = '500100200300@lid';
+    const target3Lid = '600100200300@lid';
+
+    const banGroupsMap: Record<string, GroupMetadata> = {
+      [validGroupJid]: groupsMap[validGroupJid],
+      [banGroup2Jid]: {
+        id: banGroup2Jid,
+        subject: 'Grupo Secundário 2',
+        addressingMode: 'lid',
+        participants: [
+          { id: creatorLid, admin: 'superadmin' },
+          { id: adminLid, admin: 'admin' },
+          { id: '100200300400@lid', admin: null }, // Bot initially NOT admin
+          { id: memberLid, admin: null },
+          { id: target1Lid, admin: null },
+          { id: target2Lid, admin: null },
+          { id: target3Lid, admin: null },
+        ],
+        size: 7,
+        announce: false,
+      } as unknown as GroupMetadata,
+    };
+
+    const banRemovedCalls: Array<{ jid: string; participants: string[]; action: string }> = [];
+    const banReplies: Array<{ jid: string; text: string; mentions?: string[] }> = [];
+
+    const banSock = createFakeSocket({
+      userId: '5511999990000:1@s.whatsapp.net',
+      userLid: '100200300400:1@lid',
+      groups: banGroupsMap,
+      onParticipantsUpdate: async (jid, participants, action) => {
+        banRemovedCalls.push({ jid, participants: [...participants], action });
+        return participants.map((p) => ({ status: '200', jid: p }));
+      },
+      onSendMessage: async (jid, content) => {
+        banReplies.push({ jid, text: content.text || '', mentions: content.mentions });
+      },
+      onRelay: async () => {},
+    });
+
+    const botBanPriv = whatsappBot as unknown as {
+      sock: WASocket | null;
+      state: string;
+      manualDisconnect: boolean;
+      connectedUser: { id: string; name: string } | null;
+      groupMetadataCache: Map<string, unknown>;
+      handleIncomingMessage: (sock: WASocket, msg: proto.IWebMessageInfo) => Promise<void>;
+    };
+
+    botBanPriv.manualDisconnect = false;
+    botBanPriv.sock = banSock;
+    botBanPriv.state = 'connected';
+    botBanPriv.connectedUser = { id: '5511999990000:1@s.whatsapp.net', name: 'Bot Ban' };
+    botBanPriv.groupMetadataCache.clear();
+    // Lock config to Group 1 only, and make sure Group 2 is NOT in cfg.groups!
+    configStore.setTargetGroup(validGroupJid, 'Grupo Oficial Teste');
+    configStore.update({
+      groups: configStore.get().groups.filter((g) => g.jid !== banGroup2Jid),
+    });
+
+    // 12a. Non-admin member cannot run !ban
+    await botBanPriv.handleIncomingMessage(banSock, {
+      key: { remoteJid: banGroup2Jid, fromMe: false, id: 'BAN_TEST_1', participant: memberLid },
+      message: {
+        extendedTextMessage: {
+          text: '!ban @alvo1',
+          contextInfo: { mentionedJid: [target1Lid] },
+        },
+      },
+    });
+    assert.equal(banRemovedCalls.length, 0, 'Non-admin must NOT be allowed to ban');
+    assert.match(banReplies[banReplies.length - 1]?.text || '', /Apenas administradores/i);
+
+    // 12b. Admin runs !ban in Group 2 when bot is NOT admin yet -> blocked with clear notice
+    await botBanPriv.handleIncomingMessage(banSock, {
+      key: { remoteJid: banGroup2Jid, fromMe: false, id: 'BAN_TEST_2', participant: adminLid },
+      message: {
+        extendedTextMessage: {
+          text: '!ban @alvo1',
+          contextInfo: { mentionedJid: [target1Lid] },
+        },
+      },
+    });
+    assert.equal(banRemovedCalls.length, 0, 'Must not attempt ban when bot is not group admin');
+    assert.match(banReplies[banReplies.length - 1]?.text || '', /não sou ADM/i);
+
+    // 12c. Promote bot to admin in Group 2 -> Admin uses !ban @target1 (even though Group 2 is NOT targetGroupJid!)
+    const botParticipantEntry = banGroupsMap[banGroup2Jid].participants.find((p) => p.id === '100200300400@lid');
+    if (botParticipantEntry) botParticipantEntry.admin = 'admin';
+
+    await botBanPriv.handleIncomingMessage(banSock, {
+      key: { remoteJid: banGroup2Jid, fromMe: false, id: 'BAN_TEST_3', participant: adminLid },
+      message: {
+        extendedTextMessage: {
+          text: '!ban @alvo1',
+          contextInfo: { mentionedJid: [target1Lid] },
+        },
+      },
+    });
+    assert.equal(banRemovedCalls.length, 1, 'Admin !ban in unregistered Group 2 must execute removal');
+    assert.equal(banRemovedCalls[0].jid, banGroup2Jid);
+    assert.deepEqual(banRemovedCalls[0].participants, [target1Lid]);
+    assert.equal(banRemovedCalls[0].action, 'remove');
+    assert.match(banReplies[banReplies.length - 1]?.text || '', /removido/i);
+
+    // 12d. Admin replies to a message with /ban (without @mention)
+    await botBanPriv.handleIncomingMessage(banSock, {
+      key: { remoteJid: banGroup2Jid, fromMe: false, id: 'BAN_TEST_4', participant: adminLid },
+      message: {
+        extendedTextMessage: {
+          text: '/ban',
+          contextInfo: {
+            participant: target2Lid,
+            quotedMessage: { conversation: 'spam link' },
+          },
+        },
+      },
+    });
+    assert.equal(banRemovedCalls.length, 2, 'Reply /ban must remove quoted message author');
+    assert.deepEqual(banRemovedCalls[1].participants, [target2Lid]);
+
+    // 12e. Owner sending !ban from the bot's own WhatsApp account (fromMe: true) while bot is admin
+    await botBanPriv.handleIncomingMessage(banSock, {
+      key: { remoteJid: banGroup2Jid, fromMe: true, id: 'BAN_TEST_5' },
+      message: {
+        extendedTextMessage: {
+          text: '!ban @alvo3',
+          contextInfo: { mentionedJid: [target3Lid] },
+        },
+      },
+    });
+    assert.equal(banRemovedCalls.length, 3, 'fromMe owner !ban must remove target when bot is admin');
+    assert.deepEqual(banRemovedCalls[2].participants, [target3Lid]);
+
+    // 12f. Safety guards: cannot ban the bot itself or group creator (superadmin)
+    await botBanPriv.handleIncomingMessage(banSock, {
+      key: { remoteJid: banGroup2Jid, fromMe: false, id: 'BAN_TEST_6', participant: adminLid },
+      message: {
+        extendedTextMessage: {
+          text: '!ban @bot',
+          contextInfo: { mentionedJid: ['100200300400@lid'] },
+        },
+      },
+    });
+    await botBanPriv.handleIncomingMessage(banSock, {
+      key: { remoteJid: banGroup2Jid, fromMe: false, id: 'BAN_TEST_7', participant: adminLid },
+      message: {
+        extendedTextMessage: {
+          text: '!ban @dono',
+          contextInfo: { mentionedJid: [creatorLid] },
+        },
+      },
+    });
+    assert.equal(banRemovedCalls.length, 3, 'Must never call remove for bot itself or group creator');
+    console.log('PASS Test 12');
+
+    console.log('\nALL 12 TESTS PASSED SUCCESSFULLY!');
   } finally {
     const botCleanup = whatsappBot as unknown as { sock: WASocket | null; state: string; connectedUser: unknown };
     botCleanup.sock = null;
