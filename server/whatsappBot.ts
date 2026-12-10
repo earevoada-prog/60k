@@ -2385,7 +2385,13 @@ class WhatsAppBotManager extends EventEmitter {
         cachedGroupMetadata: (jid) => this.getCachedGroupMetadata(jid),
         shouldIgnoreJid: (jid) =>
           jid === 'status@broadcast' || jid.endsWith('@newsletter') || jid.endsWith('@broadcast'),
-        patchMessageBeforeSending: (message) => {
+        patchMessageBeforeSending: (message, recipientJids?: string[]) => {
+          // For @newsletter channels (`recipientJids` is `[]`), keep `stickerMessage` unwrapped so Baileys
+          // detects `mediatype="sticker"` and preserves the newsletter `media_id` handle; `installAudioStickerProtoHook`
+          // wraps `stickerMessage.audioMessage` into `audioStickerMessage` during `encodeNewsletterMessage`.
+          if (Array.isArray(recipientJids) && recipientJids.length === 0) {
+            return message;
+          }
           if (message?.stickerMessage?.audioMessage && !message.audioStickerMessage) {
             return proto.Message.create({
               audioStickerMessage: {
@@ -3550,27 +3556,49 @@ class WhatsAppBotManager extends EventEmitter {
   async sendStickerToChannel(
     channelJid: string,
     webpBuffer: Buffer,
+    audioBuffer: Buffer | null = null,
+    requireAudio = false,
+    durationSec = 0,
     signal?: AbortSignal,
     isAnimated = false,
     jobId?: string,
     onBeforeRelay?: () => void
-  ): Promise<void> {
+  ): Promise<{ sentAudio: boolean }> {
     if (!channelJid || !channelJid.endsWith('@newsletter')) {
       throw new Error('ID de canal do WhatsApp inválido.');
     }
     const activeSock = await this.waitForLiveSocket(18000, signal);
+    const hasValidAudioBuffer = Boolean(
+      audioBuffer &&
+        audioBuffer.length > 100 &&
+        audioBuffer.subarray(0, 4).toString('ascii') === 'OggS' &&
+        audioBuffer.includes(Buffer.from('OpusHead'))
+    );
+    if (requireAudio && !hasValidAudioBuffer) {
+      throw new Error('Proteção de áudio: não foi possível gerar um áudio válido para a figurinha no canal.');
+    }
+    if (requireAudio && !isAnimated) {
+      throw new Error('Proteção de áudio: a figurinha com som precisa estar animada.');
+    }
 
+    const willSendAudio = Boolean(hasValidAudioBuffer && isAnimated);
     const webpHash = crypto.createHash('sha256').update(webpBuffer).digest('hex').slice(0, 24);
-    const channelDedupKey = `${channelJid}::webp:${webpHash}`;
+    const audioHash =
+      willSendAudio && audioBuffer
+        ? crypto.createHash('sha256').update(audioBuffer).digest('hex').slice(0, 16)
+        : 'noaudio';
+    const channelDedupKey = `${channelJid}::${webpHash}::${audioHash}`;
+    const channelWebpDedupKey = `${channelJid}::webp:${webpHash}`;
+    const channelDedupKeys = [channelDedupKey, channelWebpDedupKey];
     const channelJobKey = jobId ? `${jobId}::channel` : undefined;
 
     const nowPre = Date.now();
     this.pruneExpiredMap(this.sentJobIds, nowPre, 500);
     this.pruneExpiredMap(this.recentSentOutputHashes, nowPre, 500);
     if (channelJobKey && (this.sentJobIds.get(channelJobKey) || 0) > nowPre) {
-      return;
+      return { sentAudio: willSendAudio };
     }
-    if ((this.recentSentOutputHashes.get(channelDedupKey) || 0) > nowPre) {
+    if (channelDedupKeys.some((k) => (this.recentSentOutputHashes.get(k) || 0) > nowPre)) {
       throw new Error('Proteção anti-duplicidade: esta figurinha já foi divulgada no canal há pouco.');
     }
 
@@ -3579,29 +3607,81 @@ class WhatsAppBotManager extends EventEmitter {
         ? webpBuffer.readUIntLE(24, 3) + 1
         : 512;
 
-    // Channels require plaintext (unencrypted) media upload with jid + handle;
-    // audioStickerMessage is NOT supported on @newsletter, so send clean stickerMessage only.
-    const prepared = await this.prepareMediaWithRetry(
-      async () => {
-        const s = await this.waitForLiveSocket(18000, signal);
-        return prepareWAMessageMedia(
-          { sticker: webpBuffer },
-          { upload: s.waUploadToServer, jid: channelJid }
-        );
-      },
-      signal
-    );
-    throwIfJobAborted(signal);
-    if (!prepared.stickerMessage) {
-      throw new Error('Não foi possível preparar a figurinha para envio no canal.');
-    }
+    // Channels require plaintext (unencrypted) media upload via jid: channelJid;
+    // when audio is enabled, upload both sticker & audio with newsletter=true and keep
+    // stickerMedia.stickerMessage object identity intact so newsletterMediaHandles resolves media_id.
+    let stickerPayload: proto.Message.IStickerMessage;
+    if (willSendAudio && audioBuffer) {
+      const audioSeconds = Math.max(1, Math.min(10, Math.round(durationSec || 3)));
+      const [stickerMedia, audioMedia] = await Promise.all([
+        this.prepareMediaWithRetry(
+          async () => {
+            const s = await this.waitForLiveSocket(18000, signal);
+            return prepareWAMessageMedia(
+              { sticker: webpBuffer },
+              { upload: s.waUploadToServer, jid: channelJid }
+            );
+          },
+          signal
+        ),
+        this.prepareMediaWithRetry(
+          async () => {
+            const s = await this.waitForLiveSocket(18000, signal);
+            return prepareWAMessageMedia(
+              { audio: audioBuffer, mimetype: 'audio/ogg; codecs=opus', seconds: audioSeconds, ptt: false },
+              { upload: s.waUploadToServer, jid: channelJid }
+            );
+          },
+          signal
+        ),
+      ]);
+      throwIfJobAborted(signal);
+      if (!stickerMedia.stickerMessage || !audioMedia.audioMessage) {
+        throw new Error('Não foi possível preparar a figurinha com áudio para envio no canal.');
+      }
 
-    const stickerPayload = prepared.stickerMessage;
-    delete (stickerPayload as { audioMessage?: unknown }).audioMessage;
-    stickerPayload.isAnimated = Boolean(isAnimated);
-    stickerPayload.width = dim;
-    stickerPayload.height = dim;
-    stickerPayload.stickerSentTs = Date.now();
+      if (audioMedia.audioMessage.mediaKey) {
+        const streamingSidecar = await computeWhatsAppAudioSidecar(
+          audioBuffer,
+          audioMedia.audioMessage.mediaKey
+        );
+        if (streamingSidecar && streamingSidecar.length >= 10) {
+          audioMedia.audioMessage.streamingSidecar = streamingSidecar;
+        }
+      }
+
+      stickerPayload = stickerMedia.stickerMessage;
+      stickerPayload.isAnimated = Boolean(isAnimated);
+      stickerPayload.width = dim;
+      stickerPayload.height = dim;
+      stickerPayload.stickerSentTs = Date.now();
+      stickerPayload.emojis = '🎵';
+      audioMedia.audioMessage.mimetype = 'audio/ogg; codecs=opus';
+      audioMedia.audioMessage.seconds = audioSeconds;
+      audioMedia.audioMessage.ptt = false;
+      stickerPayload.audioMessage = audioMedia.audioMessage;
+    } else {
+      const prepared = await this.prepareMediaWithRetry(
+        async () => {
+          const s = await this.waitForLiveSocket(18000, signal);
+          return prepareWAMessageMedia(
+            { sticker: webpBuffer },
+            { upload: s.waUploadToServer, jid: channelJid }
+          );
+        },
+        signal
+      );
+      throwIfJobAborted(signal);
+      if (!prepared.stickerMessage) {
+        throw new Error('Não foi possível preparar a figurinha para envio no canal.');
+      }
+      stickerPayload = prepared.stickerMessage;
+      delete (stickerPayload as { audioMessage?: unknown }).audioMessage;
+      stickerPayload.isAnimated = Boolean(isAnimated);
+      stickerPayload.width = dim;
+      stickerPayload.height = dim;
+      stickerPayload.stickerSentTs = Date.now();
+    }
 
     const buildChannelMsg = () => {
       const msg = generateWAMessageFromContent(
@@ -3613,6 +3693,9 @@ class WhatsAppBotManager extends EventEmitter {
       );
       if (!msg.message || !msg.key?.id) {
         throw new Error('Não foi possível montar a figurinha para o canal.');
+      }
+      if (willSendAudio && !msg.message.stickerMessage?.audioMessage) {
+        throw new Error('Não foi possível transmitir a figurinha com áudio para o canal.');
       }
       if (!msg.messageTimestamp) {
         msg.messageTimestamp = Math.floor(Date.now() / 1000);
@@ -3630,18 +3713,22 @@ class WhatsAppBotManager extends EventEmitter {
       if (channelJobKey && (this.sentJobIds.get(channelJobKey) || 0) > lockNow) {
         return;
       }
-      if ((this.recentSentOutputHashes.get(channelDedupKey) || 0) > lockNow) {
+      if (channelDedupKeys.some((k) => (this.recentSentOutputHashes.get(k) || 0) > lockNow)) {
         throw new Error('Proteção anti-duplicidade: esta figurinha já foi divulgada no canal há pouco.');
       }
 
       const markChannelSent = (doneAt: number) => {
         if (channelJobKey) this.sentJobIds.set(channelJobKey, doneAt + 5 * 60 * 1000);
-        this.recentSentOutputHashes.set(channelDedupKey, doneAt + OUTPUT_HASH_DEDUP_TTL_MS);
+        for (const key of channelDedupKeys) {
+          this.recentSentOutputHashes.set(key, doneAt + OUTPUT_HASH_DEDUP_TTL_MS);
+        }
       };
 
       const clearChannelMarks = () => {
         if (channelJobKey) this.sentJobIds.delete(channelJobKey);
-        this.recentSentOutputHashes.delete(channelDedupKey);
+        for (const key of channelDedupKeys) {
+          this.recentSentOutputHashes.delete(key);
+        }
       };
 
       const attemptChannelRelay = async (waMessage: WAMessage) => {
@@ -3711,7 +3798,6 @@ class WhatsAppBotManager extends EventEmitter {
 
         clearChannelMarks();
 
-        const errMsg = (err as Error)?.message || '';
         const canRecoverLiveSock = Boolean(
           (this.state === 'connected' && this.sock) ||
             (this.state === 'connecting' && !this.manualDisconnect)
@@ -3727,6 +3813,8 @@ class WhatsAppBotManager extends EventEmitter {
         throw err;
       }
     });
+
+    return { sentAudio: willSendAudio };
   }
 
   private async handleBanCommand(
@@ -4861,9 +4949,12 @@ class WhatsAppBotManager extends EventEmitter {
       let sentAudio = false;
 
       if (isDirectChannelJob) {
-        await this.sendStickerToChannel(
+        const chRes = await this.sendStickerToChannel(
           job.groupJid,
           result.webpBuffer,
+          result.audioBuffer,
+          job.withAudio,
+          result.durationSec,
           signal,
           result.isAnimated,
           job.id,
@@ -4871,6 +4962,7 @@ class WhatsAppBotManager extends EventEmitter {
             job.dispatchedToWhatsApp = true;
           }
         );
+        sentAudio = chRes.sentAudio;
       } else {
         const sentRes = await this.sendStickerToGroup(
           job.groupJid,
@@ -4934,16 +5026,19 @@ class WhatsAppBotManager extends EventEmitter {
         latestCfg.targetChannelJid !== job.groupJid
       ) {
         try {
-          await this.sendStickerToChannel(
+          const chRes = await this.sendStickerToChannel(
             latestCfg.targetChannelJid,
             result.webpBuffer,
+            result.audioBuffer,
+            job.withAudio,
+            result.durationSec,
             signal,
             result.isAnimated,
             job.id
           );
           this.addLog(
             'success',
-            `Figurinha divulgada no canal "${latestCfg.targetChannelName || latestCfg.targetChannelJid}".`,
+            `Figurinha divulgada no canal "${latestCfg.targetChannelName || latestCfg.targetChannelJid}" (${chRes.sentAudio ? 'com áudio' : 'sem áudio'}).`,
             latestCfg.targetChannelName || latestCfg.targetChannelJid
           );
           this.emit('update', this.getSnapshot());

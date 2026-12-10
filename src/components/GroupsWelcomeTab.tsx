@@ -847,7 +847,7 @@ export function GroupsWelcomeTab({
                 </div>
               </div>
               <p className="text-xs text-zinc-400 leading-relaxed">
-                Sempre que uma figurinha for enviada, ela também é publicada automaticamente neste canal (canais do WhatsApp aceitam figurinhas animadas e estáticas sem áudio).
+                Sempre que uma figurinha for enviada, ela também é publicada automaticamente neste canal (com áudio ou normal).
               </p>
             </div>
           ) : (

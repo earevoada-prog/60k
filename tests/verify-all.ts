@@ -1554,7 +1554,7 @@ async function main() {
       });
       assert.equal(chVerifyRes.status, 200);
 
-      // 13c. Dual-mode delivery: Group + Channel active -> audioStickerMessage to Group AND clean stickerMessage (plaintext newsletter upload) to Channel
+      // 13c. Dual-mode delivery: Group + Channel active -> audioStickerMessage to BOTH Group and Channel (plaintext newsletter upload for sticker + audio)
       configStore.setTargetGroup(validGroupJid, 'Grupo Oficial Teste');
       configStore.update({
         channelBroadcastEnabled: true,
@@ -1613,28 +1613,53 @@ async function main() {
       );
 
       const channelWire = proto.Message.decode(proto.Message.encode(newsletterRelay.message).finish());
-      assert.ok(channelWire.stickerMessage, 'Channel relay must encode as plain stickerMessage');
-      assert.equal(
-        Boolean(channelWire.audioStickerMessage),
-        false,
-        'Channel relay must NEVER wrap into audioStickerMessage'
+      assert.ok(
+        channelWire.audioStickerMessage?.message?.stickerMessage?.audioMessage,
+        'Channel relay must preserve audioStickerMessage when withAudio=true'
       );
       assert.ok(
-        channelUploadOpts.some((o) => o.newsletter === true),
-        'Channel upload must request plaintext newsletter=true media upload'
+        channelUploadOpts.some((o) => o.newsletter === true && o.mediaType === 'sticker'),
+        'Channel upload must request plaintext newsletter=true sticker upload'
+      );
+      assert.ok(
+        channelUploadOpts.some((o) => o.newsletter === true && o.mediaType === 'audio'),
+        'Channel upload must request plaintext newsletter=true audio upload'
       );
       assert.ok(
         (configStore.get().stats.channelStickersSent || 0) >= 1,
         'channelStickersSent counter must increment'
       );
 
-      // 13d. Channel-only mode (no targetGroupJid)
+      // 13d. Channel-only mode (no targetGroupJid): verify both audio sticker and static silent sticker
       channelRelays.length = 0;
+      channelUploadOpts.length = 0;
       botChannelPriv.recentSentOutputHashes.clear();
       botChannelPriv.recentGroupSources.clear();
       botChannelPriv.recentRequesterStickers.clear();
       configStore.clearTargetGroup();
 
+      const chOnlyAudioForm = new FormData();
+      chOnlyAudioForm.append('media', new Blob([fs.readFileSync(avInput)], { type: 'video/mp4' }), 'ch_only_audio.mp4');
+      chOnlyAudioForm.append('withAudio', 'true');
+      const chOnlyAudioRes = await fetch(`${chBaseUrl}/api/public/stickers/upload`, {
+        method: 'POST',
+        body: chOnlyAudioForm,
+      });
+      assert.equal(chOnlyAudioRes.status, 202, 'Channel-only mode must accept audio upload even when targetGroupJid is null');
+      const { job: chOnlyAudioJob } = (await chOnlyAudioRes.json()) as { job: { id: string } };
+      const chOnlyAudioDone = await waitForJobDone(chOnlyAudioJob.id);
+      assert.equal(chOnlyAudioDone.status, 'done', `Channel-only audio job failed: ${chOnlyAudioDone.error}`);
+      assert.equal(chOnlyAudioDone.sentAudio, true, 'Channel-only audio job must report sentAudio=true');
+      assert.equal(channelRelays.length, 1);
+      assert.equal(channelRelays[0].jid, ownerChannelJid);
+      const chOnlyAudioWire = proto.Message.decode(proto.Message.encode(channelRelays[0].message).finish());
+      assert.ok(
+        chOnlyAudioWire.audioStickerMessage?.message?.stickerMessage?.audioMessage,
+        'Channel-only audio job must encode audioStickerMessage'
+      );
+
+      channelRelays.length = 0;
+      botChannelPriv.webIpCooldowns.clear();
       const chOnlyForm = new FormData();
       chOnlyForm.append('media', new Blob([fs.readFileSync(staticPng)], { type: 'image/png' }), 'ch_only_static.png');
       chOnlyForm.append('withAudio', 'false');
@@ -1642,12 +1667,16 @@ async function main() {
         method: 'POST',
         body: chOnlyForm,
       });
-      assert.equal(chOnlyRes.status, 202, 'Channel-only mode must accept public upload even when targetGroupJid is null');
+      assert.equal(chOnlyRes.status, 202, 'Channel-only mode must accept static upload when targetGroupJid is null');
       const { job: chOnlyJob } = (await chOnlyRes.json()) as { job: { id: string } };
       const chOnlyDone = await waitForJobDone(chOnlyJob.id);
-      assert.equal(chOnlyDone.status, 'done', `Channel-only job failed: ${chOnlyDone.error}`);
+      assert.equal(chOnlyDone.status, 'done', `Channel-only static job failed: ${chOnlyDone.error}`);
+      assert.equal(chOnlyDone.sentAudio, false);
       assert.equal(channelRelays.length, 1);
       assert.equal(channelRelays[0].jid, ownerChannelJid);
+      const chOnlyStaticWire = proto.Message.decode(proto.Message.encode(channelRelays[0].message).finish());
+      assert.ok(chOnlyStaticWire.stickerMessage, 'Static channel sticker must encode as plain stickerMessage');
+      assert.equal(Boolean(chOnlyStaticWire.audioStickerMessage), false);
 
       // 13e. Unlink channel endpoint
       const chDeleteRes = await fetch(`${chBaseUrl}/api/admin/bot/target-channel`, {
