@@ -96,7 +96,7 @@ export function RenderOptTab({ adminToken, data, onStateUpdate }: RenderOptTabPr
       node: '1. Entrada Site / Grupo',
       file: 'whatsappBot.ts',
       desc: 'Recebe links do site (TikTok, IG, X) ou comandos do grupo travado, validando SSRF e cooldown.',
-      metric: `${config.stats.welcomesSent} boas-vindas`,
+      metric: `${config.stats.totalStickers} figurinhas`,
     },
     {
       node: '2. Fila FIFO + 3 Tentativas',

@@ -46,6 +46,7 @@ export interface BotStats {
   avgEncodeMs: number;
   avgSendMs: number;
   welcomesSent: number;
+  channelStickersSent: number;
 }
 
 export interface BotConfig {
@@ -60,6 +61,10 @@ export interface BotConfig {
   targetGroupJid: string | null;
   targetGroupName: string;
   targetGroupInviteLink: string;
+  targetChannelJid: string | null;
+  targetChannelName: string;
+  targetChannelInviteLink: string;
+  channelBroadcastEnabled: boolean;
   clearPrivateChatsOnMessage: boolean;
   autoRegisterGroups: boolean;
   welcomeEnabled: boolean;
@@ -197,6 +202,10 @@ export interface PublicDashboardState {
   groupConfigured: boolean;
   groupName: string;
   groupInviteLink: string;
+  channelConfigured: boolean;
+  channelName: string;
+  channelInviteLink: string;
+  channelBroadcastEnabled: boolean;
   maintenanceMode?: boolean;
   maintenanceMessage?: string;
   maxQueueSize: number;
@@ -215,5 +224,14 @@ export interface GroupLookupPreview {
   name: string;
   size: number;
   alreadyJoined: boolean;
+  inviteLink: string;
+}
+
+export interface ChannelLookupPreview {
+  jid: string;
+  name: string;
+  subscribers: number;
+  role: string | null;
+  canPost: boolean;
   inviteLink: string;
 }

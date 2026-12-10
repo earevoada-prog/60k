@@ -93,7 +93,8 @@ function getJobProgressPercent(job: PublicWebJobStatus): number {
   return 50;
 }
 
-function formatCompactStatus(job: PublicWebJobStatus): string {
+function formatCompactStatus(job: PublicWebJobStatus, channelOnly = false): string {
+  const destLabel = channelOnly ? 'canal' : 'grupo';
   if (job.status === 'queued') {
     return `${Math.max(1, job.position)}º na fila — aguardando vez...`;
   }
@@ -106,14 +107,14 @@ function formatCompactStatus(job: PublicWebJobStatus): string {
     if (job.stage === 'encoding') {
       return `${retryPrefix}${job.withAudio ? 'Gerando figurinha com áudio...' : 'Gerando figurinha sem áudio...'}`;
     }
-    if (job.stage === 'sending') return `${retryPrefix}Enviando no grupo...`;
+    if (job.stage === 'sending') return `${retryPrefix}Enviando no ${destLabel}...`;
     return `${retryPrefix}Processando...`;
   }
   if (job.status === 'done') {
     if (job.processMs && job.processMs > 0) {
-      return `Figurinha enviada no grupo em ${(job.processMs / 1000).toFixed(1)}s!`;
+      return `Figurinha enviada no ${destLabel} em ${(job.processMs / 1000).toFixed(1)}s!`;
     }
-    return 'Figurinha enviada no grupo!';
+    return `Figurinha enviada no ${destLabel}!`;
   }
   return job.error || 'Não foi possível criar a figurinha.';
 }
@@ -604,7 +605,7 @@ export function PublicHome({
       {/* Minimal Top Bar: Brand + ADM Gear only */}
       <header className="h-14 sm:h-16 px-5 sm:px-8 flex items-center justify-between max-w-5xl w-full mx-auto shrink-0">
         <span className="font-display text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0">
-          {publicState.botName || 'Neitan Studio'}
+          {publicState.botName || 'Neitan'}
         </span>
 
         <button
@@ -629,7 +630,24 @@ export function PublicHome({
               {publicState.siteDescription ||
                 'TikTok · Instagram · X · ou qualquer link/arquivo de vídeo e foto'}
             </p>
-            {publicState.groupInviteLink ? (
+            {!publicState.groupConfigured && publicState.channelConfigured && publicState.channelBroadcastEnabled ? (
+              <p className="pt-0.5 text-xs sm:text-sm font-medium text-zinc-200 leading-relaxed">
+                Acompanhe o canal {publicState.channelName || 'As Figurinhas'}{' '}
+                {publicState.channelInviteLink ? (
+                  <a
+                    href={publicState.channelInviteLink}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-semibold text-blue-400 hover:text-blue-300 underline decoration-blue-400/70 underline-offset-4 transition-colors"
+                  >
+                    aqui
+                  </a>
+                ) : (
+                  'para receber as figurinhas'
+                )}
+                .
+              </p>
+            ) : publicState.groupInviteLink ? (
               <p className="pt-0.5 text-xs sm:text-sm font-medium text-zinc-200 leading-relaxed">
                 Entre antes no grupo para receber a figurinha{' '}
                 <a
@@ -640,6 +658,21 @@ export function PublicHome({
                 >
                   aqui
                 </a>
+                {publicState.channelConfigured &&
+                publicState.channelBroadcastEnabled &&
+                publicState.channelInviteLink ? (
+                  <>
+                    {' '}ou siga o canal{' '}
+                    <a
+                      href={publicState.channelInviteLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-semibold text-blue-400 hover:text-blue-300 underline decoration-blue-400/70 underline-offset-4 transition-colors"
+                    >
+                      aqui
+                    </a>
+                  </>
+                ) : null}
                 .
               </p>
             ) : (
@@ -969,7 +1002,11 @@ export function PublicHome({
                             : 'text-zinc-100'
                       }`}
                     >
-                      {formatCompactStatus(trackedJob)}
+                      {formatCompactStatus(
+                        trackedJob,
+                        !publicState.groupConfigured &&
+                          Boolean(publicState.channelConfigured && publicState.channelBroadcastEnabled)
+                      )}
                     </span>
                   </div>
                   <button
@@ -1005,7 +1042,7 @@ export function PublicHome({
 
       <footer className="py-3 px-4 pb-[max(0.75rem,env(safe-area-inset-bottom))] text-center shrink-0">
         <p className="text-[11px] text-zinc-500 tracking-wide">
-          © {new Date().getFullYear()} {publicState.botName || 'Neitan Studio'} · Todos os direitos reservados
+          © {new Date().getFullYear()} {publicState.botName || 'Neitan'} · Todos os direitos reservados
         </p>
       </footer>
     </div>

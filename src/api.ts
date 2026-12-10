@@ -1,5 +1,6 @@
 import type {
   BotConfig,
+  ChannelLookupPreview,
   DashboardState,
   GroupLookupPreview,
   PublicDashboardState,
@@ -221,6 +222,48 @@ export async function verifyTargetGroup(token: string) {
     '/api/admin/bot/verify-target-group',
     {
       method: 'POST',
+    },
+    token
+  );
+}
+
+export async function lookupChannelByLink(token: string, channelInput: string) {
+  return apiFetch<{ channel: ChannelLookupPreview; state: DashboardState }>(
+    '/api/admin/bot/lookup-channel-link',
+    {
+      method: 'POST',
+      body: JSON.stringify({ channelInput }),
+    },
+    token
+  );
+}
+
+export async function syncChannelByLink(token: string, channelInput: string) {
+  return apiFetch<DashboardState>(
+    '/api/admin/bot/sync-channel-link',
+    {
+      method: 'POST',
+      body: JSON.stringify({ channelInput }),
+    },
+    token
+  );
+}
+
+export async function verifyTargetChannel(token: string) {
+  return apiFetch<{ verification: ChannelLookupPreview; state: DashboardState }>(
+    '/api/admin/bot/verify-target-channel',
+    {
+      method: 'POST',
+    },
+    token
+  );
+}
+
+export async function clearTargetChannel(token: string) {
+  return apiFetch<DashboardState>(
+    '/api/admin/bot/target-channel',
+    {
+      method: 'DELETE',
     },
     token
   );

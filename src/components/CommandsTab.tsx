@@ -46,9 +46,9 @@ export function CommandsTab({ adminToken, data, onStateUpdate }: CommandsTabProp
     setErrorMsg(null);
     try {
       const next = await updateBotConfig(adminToken, {
-        botName: botName.trim() || 'Neitan Studio',
-        packName: packName.trim() || 'Neitan Studio',
-        packAuthor: packAuthor.trim() || 'Criado no Site',
+        botName: botName.trim() || 'Neitan',
+        packName: packName.trim() || 'Criado por Neitan',
+        packAuthor: packAuthor.trim() || 'natansoarex',
         prefix: prefix.trim() || '!',
         defaultFraming,
         commands: {

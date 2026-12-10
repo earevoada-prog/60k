@@ -31,7 +31,7 @@ export type AdminTabId = 'connection' | 'groups' | 'commands' | 'errors' | 'rend
 
 const NAV_ITEMS: Array<{ id: AdminTabId; label: string; icon: typeof QrCode }> = [
   { id: 'connection', label: 'Conexão e Fila', icon: QrCode },
-  { id: 'groups', label: 'Site, Grupo e Privado', icon: Users },
+  { id: 'groups', label: 'Site, Grupo e Canal', icon: Users },
   { id: 'commands', label: 'Comandos e Senha', icon: Terminal },
   { id: 'errors', label: 'Erros', icon: AlertTriangle },
   { id: 'render', label: 'Anti-Ban e Render 24/7', icon: Cpu },
@@ -143,7 +143,7 @@ export default function AdminStudio({
       <aside className="hidden lg:flex lg:w-64 lg:flex-col bg-[#121318] border-r border-zinc-800 shrink-0">
         <div className="h-16 px-6 flex items-center justify-between border-b border-zinc-800">
           <span className="font-display text-base font-bold tracking-tight text-white whitespace-nowrap truncate">
-            {adminData.config.botName || 'Neitan Studio'}
+            {adminData.config.botName || 'Neitan'}
           </span>
         </div>
 
@@ -311,7 +311,7 @@ export default function AdminStudio({
             </div>
           )}
 
-          {(!isConnected || !adminData.config.targetGroupJid) && (
+          {(!isConnected || (!adminData.config.targetGroupJid && !adminData.config.targetChannelJid)) && (
             <div className="p-4 rounded-xl bg-amber-950/40 border border-amber-800/70 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-start gap-2.5">
                 <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
@@ -319,12 +319,12 @@ export default function AdminStudio({
                   <p className="font-semibold text-amber-100">
                     {!isConnected
                       ? 'WhatsApp do bot desconectado no momento'
-                      : 'Nenhum grupo do WhatsApp vinculado ainda'}
+                      : 'Nenhum grupo ou canal vinculado ainda'}
                   </p>
                   <p className="mt-0.5 text-amber-300/90">
                     {!isConnected
                       ? 'Conecte o WhatsApp na aba Conexão e Fila para receber e enviar figurinhas.'
-                      : 'Vincule um grupo pelo link ou pela busca na aba Site, Grupo e Privado.'}
+                      : 'Vincule um grupo ou canal pelo link na aba Site, Grupo e Canal.'}
                   </p>
                 </div>
               </div>
@@ -333,7 +333,7 @@ export default function AdminStudio({
                 onClick={() => onSelectTab(!isConnected ? 'connection' : 'groups')}
                 className="px-3.5 py-1.5 bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
-                {!isConnected ? 'Ir para Conexão' : 'Configurar grupo'}
+                {!isConnected ? 'Ir para Conexão' : 'Configurar destino'}
               </button>
             </div>
           )}

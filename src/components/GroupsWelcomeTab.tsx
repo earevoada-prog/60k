@@ -4,6 +4,7 @@ import {
   Globe,
   Link2,
   Lock,
+  Megaphone,
   MessageSquareOff,
   RefreshCw,
   Save,
@@ -13,17 +14,21 @@ import {
   Users,
 } from 'lucide-react';
 import {
+  clearTargetChannel,
   clearTargetGroup,
   deleteGroup,
+  lookupChannelByLink,
   lookupGroupByLink,
   selectParticipatingGroup,
+  syncChannelByLink,
   syncGroupByLink,
   syncWhatsAppGroups,
   updateBotConfig,
   updateGroup,
+  verifyTargetChannel,
   verifyTargetGroup,
 } from '../api';
-import type { DashboardState, GroupLookupPreview } from '../types';
+import type { ChannelLookupPreview, DashboardState, GroupLookupPreview } from '../types';
 
 interface GroupsWelcomeTabProps {
   adminToken: string;
@@ -51,11 +56,18 @@ export function GroupsWelcomeTab({
   const [verifyingGroup, setVerifyingGroup] = useState(false);
   const [groupFilter, setGroupFilter] = useState('');
 
-  const [welcomeEnabled, setWelcomeEnabled] = useState(config.welcomeEnabled);
-  const [welcomeText, setWelcomeText] = useState(config.welcomeMessage);
   const [clearPrivate, setClearPrivate] = useState(config.clearPrivateChatsOnMessage ?? false);
-  const [saving, setSaving] = useState(false);
   const [savingPrivate, setSavingPrivate] = useState(false);
+
+  const [channelInput, setChannelInput] = useState(
+    config.targetChannelInviteLink || config.targetChannelJid || ''
+  );
+  const [channelPreview, setChannelPreview] = useState<ChannelLookupPreview | null>(null);
+  const [searchingChannel, setSearchingChannel] = useState(false);
+  const [syncingChannel, setSyncingChannel] = useState(false);
+  const [verifyingChannel, setVerifyingChannel] = useState(false);
+  const [togglingChannel, setTogglingChannel] = useState(false);
+
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -69,6 +81,12 @@ export function GroupsWelcomeTab({
       setInviteLink(config.targetGroupInviteLink);
     }
   }, [config.targetGroupInviteLink]);
+
+  useEffect(() => {
+    if (config.targetChannelInviteLink || config.targetChannelJid) {
+      setChannelInput(config.targetChannelInviteLink || config.targetChannelJid || '');
+    }
+  }, [config.targetChannelInviteLink, config.targetChannelJid]);
 
   useEffect(() => {
     setSiteTitle(config.siteTitle || '');
@@ -249,9 +267,9 @@ export function GroupsWelcomeTab({
     }
   }
 
-  async function handleToggleGroup(jid: string, field: 'enabled' | 'welcomeEnabled', val: boolean) {
+  async function handleToggleGroup(jid: string, val: boolean) {
     try {
-      onStateUpdate(await updateGroup(adminToken, jid, { [field]: val }));
+      onStateUpdate(await updateGroup(adminToken, jid, { enabled: val }));
     } catch (err) {
       setErrorMsg((err as Error).message);
     }
@@ -265,26 +283,105 @@ export function GroupsWelcomeTab({
     }
   }
 
-  async function handleSaveWelcome() {
-    setSaving(true);
+  async function handleLookupChannel() {
+    if (!channelInput.trim()) return;
+    setSearchingChannel(true);
     setFeedback(null);
     setErrorMsg(null);
+    setChannelPreview(null);
     try {
-      const next = await updateBotConfig(adminToken, {
-        welcomeEnabled,
-        welcomeMessage: welcomeText,
-      });
-      onStateUpdate(next);
-      setFeedback('Mensagem de boas-vindas salva.');
+      const res = await lookupChannelByLink(adminToken, channelInput);
+      setChannelPreview(res.channel);
+      onStateUpdate(res.state);
+      if (res.channel.canPost) {
+        setFeedback(`Canal encontrado: "${res.channel.name}" (${res.channel.subscribers} seguidor(es)). Clique em "Usar este canal" para confirmar.`);
+      } else {
+        setErrorMsg(`Canal "${res.channel.name}" encontrado, mas o WhatsApp conectado não é ADM nem dono dele.`);
+      }
     } catch (err) {
       setErrorMsg((err as Error).message);
     } finally {
-      setSaving(false);
+      setSearchingChannel(false);
     }
   }
 
-  function insertPlaceholder(tag: string) {
-    setWelcomeText((prev) => `${prev}${prev.endsWith(' ') || prev.endsWith('\n') ? '' : ' '}${tag}`);
+  async function handleSyncChannel(e: FormEvent) {
+    e.preventDefault();
+    if (!channelInput.trim()) return;
+    setSyncingChannel(true);
+    setFeedback(null);
+    setErrorMsg(null);
+    try {
+      const next = await syncChannelByLink(adminToken, channelInput);
+      setChannelPreview(null);
+      onStateUpdate(next);
+      setFeedback(
+        `Canal "${next.config.targetChannelName}" sincronizado! As figurinhas serão divulgadas automaticamente nele.`
+      );
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setSyncingChannel(false);
+    }
+  }
+
+  async function handleToggleChannelBroadcast() {
+    setTogglingChannel(true);
+    setFeedback(null);
+    setErrorMsg(null);
+    try {
+      const nextValue = !(config.channelBroadcastEnabled ?? true);
+      const next = await updateBotConfig(adminToken, {
+        channelBroadcastEnabled: nextValue,
+      });
+      onStateUpdate(next);
+      setFeedback(
+        nextValue
+          ? 'Divulgação automática no canal ativada.'
+          : 'Divulgação automática no canal pausada.'
+      );
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setTogglingChannel(false);
+    }
+  }
+
+  async function handleVerifyTargetChannel() {
+    setVerifyingChannel(true);
+    setFeedback(null);
+    setErrorMsg(null);
+    try {
+      const res = await verifyTargetChannel(adminToken);
+      onStateUpdate(res.state);
+      if (!res.verification.canPost) {
+        setErrorMsg(
+          `Canal "${res.verification.name}" localizado, mas esta conta do WhatsApp não tem permissão de ADM/dono para publicar.`
+        );
+      } else {
+        setFeedback(
+          `Canal confirmado: autorizado para publicar em "${res.verification.name}" (${res.verification.subscribers} seguidor(es)).`
+        );
+      }
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setVerifyingChannel(false);
+    }
+  }
+
+  async function handleUnlinkChannel() {
+    setFeedback(null);
+    setErrorMsg(null);
+    try {
+      const next = await clearTargetChannel(adminToken);
+      onStateUpdate(next);
+      setChannelInput('');
+      setChannelPreview(null);
+      setFeedback('Canal desvinculado.');
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    }
   }
 
   const filteredGroups = config.groups.filter((g) => {
@@ -292,17 +389,6 @@ export function GroupsWelcomeTab({
     if (!q) return true;
     return g.name.toLowerCase().includes(q) || g.jid.toLowerCase().includes(q);
   });
-
-  const previewWelcome = welcomeText
-    .replace(/\{nome\}/gi, '@Gabriel @Marina @Lucas')
-    .replace(
-      /\{grupo\}/gi,
-      config.targetGroupName || lockedGroup?.name || config.groups[0]?.name || 'Grupo dos Amigos'
-    )
-    .replace(
-      /\{comandos\}/gi,
-      `${config.prefix}${config.commands.audioSticker[0]} · ${config.prefix}${config.commands.sticker[0]} · ${config.prefix}${config.commands.menu[0]}`
-    );
 
   return (
     <div className="space-y-6">
@@ -481,38 +567,17 @@ export function GroupsWelcomeTab({
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   {lockedGroup && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleToggleGroup(lockedGroup.jid, 'enabled', !lockedGroup.enabled)
-                        }
-                        className={`px-3 py-1.5 text-xs font-medium rounded-lg border whitespace-nowrap transition-colors ${
-                          lockedGroup.enabled
-                            ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
-                            : 'bg-[#09090B] border-zinc-800 text-zinc-400'
-                        }`}
-                      >
-                        {lockedGroup.enabled ? 'Bot Ativo' : 'Bot Pausado'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleToggleGroup(
-                            lockedGroup.jid,
-                            'welcomeEnabled',
-                            !lockedGroup.welcomeEnabled
-                          )
-                        }
-                        className={`px-3 py-1.5 text-xs font-medium rounded-lg border whitespace-nowrap transition-colors ${
-                          lockedGroup.welcomeEnabled
-                            ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
-                            : 'bg-[#09090B] border-zinc-800 text-zinc-400'
-                        }`}
-                      >
-                        {lockedGroup.welcomeEnabled ? 'Boas-vindas: Ligado' : 'Boas-vindas: Desligado'}
-                      </button>
-                    </>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleGroup(lockedGroup.jid, !lockedGroup.enabled)}
+                      className={`px-3 py-1.5 text-xs font-medium rounded-lg border whitespace-nowrap transition-colors ${
+                        lockedGroup.enabled
+                          ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                          : 'bg-[#09090B] border-zinc-800 text-zinc-400'
+                      }`}
+                    >
+                      {lockedGroup.enabled ? 'Bot Ativo' : 'Bot Pausado'}
+                    </button>
                   )}
 
                   <button
@@ -649,6 +714,150 @@ export function GroupsWelcomeTab({
         </div>
       </section>
 
+      {/* WhatsApp Channel (Newsletter) Broadcast Card */}
+      <section className="bg-[#121318] border border-zinc-800 rounded-xl overflow-hidden">
+        <div className="p-6 border-b border-zinc-800 flex items-start gap-3.5">
+          <div className="w-10 h-10 rounded-lg bg-blue-500/15 border border-blue-500/30 flex items-center justify-center text-blue-400 shrink-0">
+            <Megaphone className="w-5 h-5" />
+          </div>
+          <div>
+            <h2 className="text-base font-semibold text-white">
+              Canal do WhatsApp (Divulgar Figurinhas)
+            </h2>
+            <p className="text-xs text-zinc-400 mt-1">
+              Cole o link do seu canal (ex: <span className="font-mono text-zinc-300">https://whatsapp.com/channel/...</span>) ou o ID <span className="font-mono text-zinc-300">@newsletter</span>. O WhatsApp conectado precisa ser o dono ou administrador do canal.
+            </p>
+          </div>
+        </div>
+
+        <div className="p-6 space-y-5">
+          <form onSubmit={handleSyncChannel} className="flex flex-col md:flex-row gap-3">
+            <input
+              type="text"
+              value={channelInput}
+              onChange={(e) => setChannelInput(e.target.value)}
+              placeholder="https://whatsapp.com/channel/SeuCanalAqui"
+              className="flex-1 min-w-0 px-3.5 py-2.5 text-sm font-mono bg-[#09090B] border border-zinc-800 rounded-lg text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
+            />
+            <button
+              type="button"
+              onClick={handleLookupChannel}
+              disabled={!isConnected || searchingChannel || !channelInput.trim()}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#09090B] hover:bg-zinc-900 disabled:opacity-50 border border-zinc-800 text-zinc-200 text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <Search className={`w-4 h-4 ${searchingChannel ? 'animate-pulse' : ''}`} />
+              {searchingChannel ? 'Buscando...' : 'Buscar canal'}
+            </button>
+            <button
+              type="submit"
+              disabled={!isConnected || syncingChannel || !channelInput.trim()}
+              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`w-4 h-4 ${syncingChannel ? 'animate-spin' : ''}`} />
+              {syncingChannel ? 'Sincronizando...' : 'Sincronizar canal'}
+            </button>
+          </form>
+
+          {channelPreview && (
+            <div className="p-4 rounded-xl bg-[#09090B] border border-zinc-800 flex flex-wrap items-center justify-between gap-4">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-zinc-400">
+                  Canal encontrado
+                </p>
+                <p className="text-sm font-semibold text-white mt-0.5 truncate">
+                  {channelPreview.name}
+                </p>
+                <p className="text-xs text-zinc-400 font-mono mt-0.5">
+                  {channelPreview.subscribers} seguidor(es) ·{' '}
+                  {channelPreview.canPost
+                    ? channelPreview.role === 'OWNER'
+                      ? 'Conta é dona do canal'
+                      : 'Conta é ADM do canal'
+                    : 'Sem permissão de ADM para publicar'}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={syncingChannel || !channelPreview.canPost}
+                onClick={() => {
+                  const fakeEvt = { preventDefault() {} } as FormEvent;
+                  handleSyncChannel(fakeEvt);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold rounded-lg whitespace-nowrap"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Usar este canal
+              </button>
+            </div>
+          )}
+
+          {config.targetChannelJid ? (
+            <div className="p-4 rounded-xl bg-emerald-950/30 border border-emerald-800/60 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-start gap-3 min-w-0">
+                  <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold text-white truncate">
+                        {config.targetChannelName || 'Canal Sincronizado'}
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-300">
+                        <Megaphone className="w-3 h-3" />
+                        {(config.channelBroadcastEnabled ?? true) ? 'Divulgação ativa' : 'Divulgação pausada'}
+                      </span>
+                    </div>
+                    <p className="text-xs font-mono text-zinc-400 mt-0.5 truncate">
+                      {config.targetChannelJid} · {config.stats.channelStickersSent || 0} figurinha(s) divulgada(s)
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={togglingChannel}
+                    onClick={handleToggleChannelBroadcast}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-lg border whitespace-nowrap transition-colors ${
+                      (config.channelBroadcastEnabled ?? true)
+                        ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                        : 'bg-[#09090B] border-zinc-800 text-zinc-400'
+                    }`}
+                  >
+                    {(config.channelBroadcastEnabled ?? true) ? 'Divulgação: Ativa' : 'Divulgação: Pausada'}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!isConnected || verifyingChannel}
+                    onClick={handleVerifyTargetChannel}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-emerald-950/60 hover:bg-emerald-900/60 disabled:opacity-50 border border-emerald-700/70 text-emerald-200 rounded-lg whitespace-nowrap"
+                  >
+                    <CheckCircle2 className={`w-3.5 h-3.5 ${verifyingChannel ? 'animate-pulse' : ''}`} />
+                    {verifyingChannel ? 'Verificando...' : 'Verificar canal'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleUnlinkChannel}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-red-950/40 hover:bg-red-900/50 border border-red-900/70 text-red-300 rounded-lg whitespace-nowrap"
+                  >
+                    <Unlink className="w-3.5 h-3.5" />
+                    Desvincular
+                  </button>
+                </div>
+              </div>
+              <p className="text-xs text-zinc-400 leading-relaxed">
+                Sempre que uma figurinha for enviada, ela também é publicada automaticamente neste canal (canais do WhatsApp aceitam figurinhas animadas e estáticas sem áudio).
+              </p>
+            </div>
+          ) : (
+            <div className="p-4 rounded-xl bg-[#09090B] border border-zinc-800 text-xs text-zinc-400">
+              Nenhum canal vinculado ainda. Cole o link do seu canal acima e clique em <strong className="text-zinc-200">Sincronizar canal</strong> para divulgar as figurinhas lá também.
+            </div>
+          )}
+        </div>
+      </section>
+
       {/* Optional Private DM Auto-Clear Toggle */}
       <section className="bg-[#121318] border border-zinc-800 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-start gap-3.5">
@@ -697,91 +906,6 @@ export function GroupsWelcomeTab({
               : 'Ativar limpeza de PV'}
         </button>
       </section>
-
-      {/* Welcome Message Editor + Live Preview */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-        <div className="lg:col-span-7 bg-[#121318] border border-zinc-800 rounded-xl p-6 space-y-4">
-          <div>
-            <h3 className="text-base font-semibold text-white">
-              Mensagem de Boas-Vindas no Grupo
-            </h3>
-            <p className="text-xs text-zinc-400">
-              Quando novas pessoas entrarem no grupo sincronizado, o bot marca todas em uma única mensagem.
-            </p>
-          </div>
-
-          <div className="pt-1">
-            <label className="inline-flex items-center gap-2 text-sm text-zinc-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={welcomeEnabled}
-                onChange={(e) => setWelcomeEnabled(e.target.checked)}
-                className="w-4 h-4 rounded border-zinc-700 bg-[#09090B] text-blue-600 focus:ring-blue-500"
-              />
-              Ativar boas-vindas ao entrar no grupo
-            </label>
-          </div>
-
-          <div>
-            <div className="flex items-center justify-between mb-1.5">
-              <label className="text-xs font-medium text-zinc-300" htmlFor="welcome-msg">
-                Texto da mensagem
-              </label>
-              <div className="flex items-center gap-1.5">
-                {['{nome}', '{grupo}', '{comandos}'].map((tag) => (
-                  <button
-                    key={tag}
-                    type="button"
-                    onClick={() => insertPlaceholder(tag)}
-                    className="px-2 py-0.5 text-xs font-mono bg-[#09090B] border border-zinc-800 hover:bg-zinc-900 text-zinc-300 rounded whitespace-nowrap"
-                  >
-                    + {tag}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <textarea
-              id="welcome-msg"
-              rows={6}
-              value={welcomeText}
-              onChange={(e) => setWelcomeText(e.target.value)}
-              className="w-full p-3 text-sm bg-[#09090B] border border-zinc-800 rounded-lg text-zinc-100 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
-            />
-          </div>
-
-          <button
-            type="button"
-            disabled={saving}
-            onClick={handleSaveWelcome}
-            className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-sm font-medium rounded-lg transition-colors whitespace-nowrap"
-          >
-            <Save className="w-4 h-4" />
-            {saving ? 'Salvando...' : 'Salvar boas-vindas'}
-          </button>
-        </div>
-
-        <div className="lg:col-span-5 bg-[#0B141A] border border-zinc-800 rounded-xl p-6 flex flex-col justify-between">
-          <div>
-            <p className="text-xs font-medium text-zinc-400 mb-3">
-              Prévia no grupo do WhatsApp
-            </p>
-            <div className="bg-[#202C33] rounded-xl rounded-tl-none p-4 border border-white/5 max-w-md">
-              <p className="text-xs font-semibold text-emerald-400 mb-1">
-                {config.botName}
-              </p>
-              <p className="text-sm text-zinc-100 whitespace-pre-wrap leading-relaxed">
-                {previewWelcome}
-              </p>
-              <p className="text-[11px] text-zinc-400 text-right mt-2 font-mono">
-                18:42
-              </p>
-            </div>
-          </div>
-          <p className="text-xs text-zinc-400 mt-4">
-            Menções com <code className="bg-[#121318] border border-zinc-800 text-zinc-200 px-1 rounded">{'{nome}'}</code> agrupam automaticamente todos os novos membros aceitos juntos em uma única frase.
-          </p>
-        </div>
-      </div>
     </div>
   );
 }

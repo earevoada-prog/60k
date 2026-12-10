@@ -407,6 +407,34 @@ export async function createExpressApp(options?: { enableVite?: boolean }) {
         body.targetGroupInviteLink = '';
       }
     }
+    if (typeof body.targetChannelInviteLink === 'string') {
+      const rawChannelLink = body.targetChannelInviteLink.trim();
+      if (rawChannelLink) {
+        const normalized = /^https?:\/\//i.test(rawChannelLink)
+          ? rawChannelLink
+          : `https://${rawChannelLink}`;
+        let parsed: URL;
+        try {
+          parsed = new URL(normalized);
+        } catch {
+          res.status(400).json({ error: 'Link do canal inválido.' });
+          return;
+        }
+        const host = parsed.hostname.toLowerCase();
+        if (
+          (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
+          (host !== 'whatsapp.com' && !host.endsWith('.whatsapp.com')) ||
+          !parsed.pathname.toLowerCase().includes('/channel/')
+        ) {
+          res.status(400).json({ error: 'Informe um link oficial de canal do WhatsApp (https://whatsapp.com/channel/...).' });
+          return;
+        }
+        parsed.protocol = 'https:';
+        body.targetChannelInviteLink = parsed.toString();
+      } else {
+        body.targetChannelInviteLink = '';
+      }
+    }
     const prevMaint = configStore.get().maintenanceMode;
     configStore.update(body);
     if (typeof body.maintenanceMode === 'boolean' && body.maintenanceMode !== prevMaint) {
@@ -508,6 +536,60 @@ export async function createExpressApp(options?: { enableVite?: boolean }) {
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
+  });
+
+  app.post('/api/admin/bot/lookup-channel-link', requireAdmin, async (req, res) => {
+    const channelInput =
+      typeof req.body?.channelInput === 'string'
+        ? req.body.channelInput.trim()
+        : typeof req.body?.inviteLink === 'string'
+          ? req.body.inviteLink.trim()
+          : '';
+    if (!channelInput) {
+      res.status(400).json({ error: 'Cole o link do canal do WhatsApp ou o ID @newsletter.' });
+      return;
+    }
+    try {
+      const channel = await whatsappBot.lookupChannelByInput(channelInput);
+      res.json({ channel, state: buildAdminStatePayload() });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/admin/bot/sync-channel-link', requireAdmin, async (req, res) => {
+    const channelInput =
+      typeof req.body?.channelInput === 'string'
+        ? req.body.channelInput.trim()
+        : typeof req.body?.inviteLink === 'string'
+          ? req.body.inviteLink.trim()
+          : '';
+    if (!channelInput) {
+      res.status(400).json({ error: 'Cole o link do canal do WhatsApp ou o ID @newsletter.' });
+      return;
+    }
+    try {
+      await whatsappBot.syncChannelByInput(channelInput);
+      res.json(buildAdminStatePayload());
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/admin/bot/verify-target-channel', requireAdmin, async (_req, res) => {
+    try {
+      const verification = await whatsappBot.verifyConfiguredTargetChannel();
+      res.json({ verification, state: buildAdminStatePayload() });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/admin/bot/target-channel', requireAdmin, (_req, res) => {
+    configStore.clearTargetChannel();
+    whatsappBot.addLog('info', 'Canal do WhatsApp desvinculado da divulgação automática.');
+    whatsappBot.emit('update', whatsappBot.getSnapshot());
+    res.json(buildAdminStatePayload());
   });
 
   app.get('/api/admin/bot/session-backup', requireAdmin, async (_req, res) => {

@@ -90,6 +90,7 @@ function createFakeSocket(options: {
   userLid?: string;
   groups: Record<string, GroupMetadata>;
   inviteGroups?: Record<string, GroupMetadata>;
+  newsletters?: Record<string, Record<string, unknown>>;
   onAcceptInvite?: (code: string) => Promise<string>;
   onParticipantsUpdate?: (
     jid: string,
@@ -97,6 +98,7 @@ function createFakeSocket(options: {
     action: string
   ) => Promise<Array<{ status: string; jid: string }>>;
   onSendMessage?: (jid: string, content: { text?: string; mentions?: string[] }) => Promise<void>;
+  onWaUpload?: (opts: Record<string, unknown>) => void;
   onRelay: (
     jid: string,
     message: proto.IMessage,
@@ -144,6 +146,18 @@ function createFakeSocket(options: {
       }
       return participants.map((p) => ({ status: '200', jid: p }));
     },
+    newsletterMetadata: async (type: 'invite' | 'jid', key: string) => {
+      const entries = Object.values(options.newsletters || {});
+      if (type === 'jid') {
+        return options.newsletters?.[key] || null;
+      }
+      return (
+        entries.find((item) => {
+          const thread = item.thread_metadata as { invite?: string } | undefined;
+          return item.invite === key || thread?.invite === key;
+        }) || null
+      );
+    },
     sendMessage: async (jid: string, content: { text?: string; mentions?: string[] }) => {
       if (options.onSendMessage) {
         await options.onSendMessage(jid, content);
@@ -152,11 +166,16 @@ function createFakeSocket(options: {
     },
     waUploadToServer: async (
       _stream: unknown,
-      _opts: unknown
-    ): Promise<{ mediaUrl: string; directPath: string }> => ({
-      mediaUrl: 'https://mmg.whatsapp.net/v/t62.15575-24/fake-media-path',
-      directPath: '/v/t62.15575-24/fake-media-path',
-    }),
+      opts: Record<string, unknown>
+    ): Promise<{ mediaUrl: string; directPath: string; handle?: string }> => {
+      options.onWaUpload?.(opts || {});
+      const isNewsletter = Boolean(opts?.newsletter);
+      return {
+        mediaUrl: 'https://mmg.whatsapp.net/v/t62.15575-24/fake-media-path',
+        directPath: '/v/t62.15575-24/fake-media-path',
+        ...(isNewsletter ? { handle: 'newsletter_handle_test_123' } : {}),
+      };
+    },
     relayMessage: async (
       jid: string,
       message: proto.IMessage,
@@ -1410,7 +1429,244 @@ async function main() {
     assert.equal(banRemovedCalls.length, 3, 'Must never call remove for bot itself or group creator');
     console.log('PASS Test 12');
 
-    console.log('\nALL 12 TESTS PASSED SUCCESSFULLY!');
+    // =========================================================================
+    // TEST 13: WhatsApp Channel (@newsletter) Sync, Permissions & Dual/Direct Delivery
+    // =========================================================================
+    console.log('Running Test 13: WhatsApp Channel lookup, admin check, dual group+channel & channel-only delivery...');
+    const ownerChannelJid = '120363999000111222@newsletter';
+    const subscriberChannelJid = '120363999000333444@newsletter';
+    const channelUploadOpts: Array<Record<string, unknown>> = [];
+    const channelRelays: Array<{ jid: string; message: proto.IMessage }> = [];
+
+    const channelSock = createFakeSocket({
+      groups: groupsMap,
+      newsletters: {
+        [ownerChannelJid]: {
+          id: ownerChannelJid,
+          thread_metadata: {
+            name: { text: 'As Figurinhas' },
+            subscribers_count: '1540',
+            invite: '0029VaOWNERCH123',
+          },
+          viewer_metadata: {
+            role: 'OWNER',
+          },
+        },
+        [subscriberChannelJid]: {
+          id: subscriberChannelJid,
+          name: 'Canal Terceiro',
+          subscribers: 200,
+          invite: '0029VaSUBCH456',
+          viewer_metadata: {
+            role: 'SUBSCRIBER',
+          },
+        },
+      },
+      onWaUpload: (opts) => {
+        channelUploadOpts.push(opts);
+      },
+      onRelay: async (jid, message, opts) => {
+        channelRelays.push({ jid, message });
+        setImmediate(() =>
+          whatsappBot.handleServerMessageAck({ attrs: { id: opts.messageId!, from: jid } })
+        );
+      },
+    });
+
+    const botChannelPriv = whatsappBot as unknown as {
+      sock: WASocket | null;
+      state: string;
+      manualDisconnect: boolean;
+      connectedUser: { id: string; name: string } | null;
+      recentSentOutputHashes: Map<string, number>;
+      recentGroupSources: Map<string, number>;
+      recentRequesterStickers: Map<string, number>;
+      webIpCooldowns: Map<string, number>;
+    };
+
+    botChannelPriv.manualDisconnect = false;
+    botChannelPriv.sock = channelSock;
+    botChannelPriv.state = 'connected';
+    botChannelPriv.connectedUser = { id: '5511999990000:1@s.whatsapp.net', name: 'Neitan' };
+    botChannelPriv.recentSentOutputHashes.clear();
+    botChannelPriv.recentGroupSources.clear();
+    botChannelPriv.recentRequesterStickers.clear();
+    botChannelPriv.webIpCooldowns.clear();
+
+    const prevChannelAdminPass = process.env.ADMIN_PASSCODE;
+    process.env.ADMIN_PASSCODE = 'test_channel_pass_2026';
+    const { httpServer: chServer } = await createExpressApp({ enableVite: false });
+    await new Promise<void>((resolve) => chServer.listen(0, '127.0.0.1', resolve));
+    const chPort = (chServer.address() as AddressInfo).port;
+    const chBaseUrl = `http://127.0.0.1:${chPort}`;
+
+    try {
+      const chLoginRes = await fetch(`${chBaseUrl}/api/admin/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'test_channel_pass_2026' }),
+      });
+      assert.equal(chLoginRes.status, 200);
+      const { token: chToken } = (await chLoginRes.json()) as { token: string };
+
+      // 13a. Reject syncing a channel where bot is only SUBSCRIBER
+      const subSyncRes = await fetch(`${chBaseUrl}/api/admin/bot/sync-channel-link`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${chToken}`,
+        },
+        body: JSON.stringify({ channelInput: 'https://whatsapp.com/channel/0029VaSUBCH456' }),
+      });
+      assert.equal(subSyncRes.status, 400, 'Non-admin/subscriber channel must be rejected');
+
+      // 13b. Lookup & sync OWNER channel ("As Figurinhas") via invite URL
+      const chLookupRes = await fetch(`${chBaseUrl}/api/admin/bot/lookup-channel-link`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${chToken}`,
+        },
+        body: JSON.stringify({ channelInput: 'https://whatsapp.com/channel/0029VaOWNERCH123' }),
+      });
+      assert.equal(chLookupRes.status, 200);
+      const chLookupJson = (await chLookupRes.json()) as {
+        channel: { jid: string; name: string; canPost: boolean; subscribers: number };
+      };
+      assert.equal(chLookupJson.channel.jid, ownerChannelJid);
+      assert.equal(chLookupJson.channel.name, 'As Figurinhas');
+      assert.equal(chLookupJson.channel.canPost, true);
+      assert.equal(chLookupJson.channel.subscribers, 1540);
+
+      const chSyncRes = await fetch(`${chBaseUrl}/api/admin/bot/sync-channel-link`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${chToken}`,
+        },
+        body: JSON.stringify({ channelInput: 'https://whatsapp.com/channel/0029VaOWNERCH123' }),
+      });
+      assert.equal(chSyncRes.status, 200);
+
+      const chVerifyRes = await fetch(`${chBaseUrl}/api/admin/bot/verify-target-channel`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${chToken}` },
+      });
+      assert.equal(chVerifyRes.status, 200);
+
+      // 13c. Dual-mode delivery: Group + Channel active -> audioStickerMessage to Group AND clean stickerMessage (plaintext newsletter upload) to Channel
+      configStore.setTargetGroup(validGroupJid, 'Grupo Oficial Teste');
+      configStore.update({
+        channelBroadcastEnabled: true,
+        optimization: { ...configStore.get().optimization, cooldownSec: 0 },
+      });
+
+      const pubChRes = await fetch(`${chBaseUrl}/api/public/state`);
+      assert.equal(pubChRes.status, 200);
+      const pubChJson = (await pubChRes.json()) as {
+        channelConfigured: boolean;
+        channelName: string;
+        channelBroadcastEnabled: boolean;
+      };
+      assert.equal(pubChJson.channelConfigured, true);
+      assert.equal(pubChJson.channelName, 'As Figurinhas');
+      assert.equal(pubChJson.channelBroadcastEnabled, true);
+
+      const dualForm = new FormData();
+      dualForm.append('media', new Blob([fs.readFileSync(avInput)], { type: 'video/mp4' }), 'dual_channel_test.mp4');
+      dualForm.append('withAudio', 'true');
+      dualForm.append('requesterName', 'CanalTester');
+
+      const dualSubmitRes = await fetch(`${chBaseUrl}/api/public/stickers/upload`, {
+        method: 'POST',
+        body: dualForm,
+      });
+      assert.equal(dualSubmitRes.status, 202);
+      const { job: dualJob } = (await dualSubmitRes.json()) as { job: { id: string } };
+
+      const waitForJobDone = async (jobId: string) => {
+        const dl = Date.now() + 30000;
+        while (Date.now() < dl) {
+          const r = await fetch(`${chBaseUrl}/api/public/jobs/${encodeURIComponent(jobId)}`);
+          const j = (await r.json()) as { status: string; sentAudio?: boolean; error?: string };
+          if (j.status === 'done' || j.status === 'error') return j;
+          await new Promise((res) => setTimeout(res, 120));
+        }
+        throw new Error('Job timeout');
+      };
+
+      const dualDone = await waitForJobDone(dualJob.id);
+      assert.equal(dualDone.status, 'done', `Dual job failed: ${dualDone.error}`);
+      assert.equal(dualDone.sentAudio, true);
+
+      // Give brief moment for sequential channel broadcast after job completion
+      await new Promise((res) => setTimeout(res, 250));
+      const groupRelay = channelRelays.find((r) => r.jid === validGroupJid);
+      const newsletterRelay = channelRelays.find((r) => r.jid === ownerChannelJid);
+      assert.ok(groupRelay, 'Group must receive the sticker');
+      assert.ok(newsletterRelay, 'Channel (@newsletter) must receive the broadcast sticker');
+
+      const groupWire = proto.Message.decode(proto.Message.encode(groupRelay.message).finish());
+      assert.ok(
+        groupWire.audioStickerMessage?.message?.stickerMessage?.audioMessage,
+        'Group relay must preserve audioStickerMessage'
+      );
+
+      const channelWire = proto.Message.decode(proto.Message.encode(newsletterRelay.message).finish());
+      assert.ok(channelWire.stickerMessage, 'Channel relay must encode as plain stickerMessage');
+      assert.equal(
+        Boolean(channelWire.audioStickerMessage),
+        false,
+        'Channel relay must NEVER wrap into audioStickerMessage'
+      );
+      assert.ok(
+        channelUploadOpts.some((o) => o.newsletter === true),
+        'Channel upload must request plaintext newsletter=true media upload'
+      );
+      assert.ok(
+        (configStore.get().stats.channelStickersSent || 0) >= 1,
+        'channelStickersSent counter must increment'
+      );
+
+      // 13d. Channel-only mode (no targetGroupJid)
+      channelRelays.length = 0;
+      botChannelPriv.recentSentOutputHashes.clear();
+      botChannelPriv.recentGroupSources.clear();
+      botChannelPriv.recentRequesterStickers.clear();
+      configStore.clearTargetGroup();
+
+      const chOnlyForm = new FormData();
+      chOnlyForm.append('media', new Blob([fs.readFileSync(staticPng)], { type: 'image/png' }), 'ch_only_static.png');
+      chOnlyForm.append('withAudio', 'false');
+      const chOnlyRes = await fetch(`${chBaseUrl}/api/public/stickers/upload`, {
+        method: 'POST',
+        body: chOnlyForm,
+      });
+      assert.equal(chOnlyRes.status, 202, 'Channel-only mode must accept public upload even when targetGroupJid is null');
+      const { job: chOnlyJob } = (await chOnlyRes.json()) as { job: { id: string } };
+      const chOnlyDone = await waitForJobDone(chOnlyJob.id);
+      assert.equal(chOnlyDone.status, 'done', `Channel-only job failed: ${chOnlyDone.error}`);
+      assert.equal(channelRelays.length, 1);
+      assert.equal(channelRelays[0].jid, ownerChannelJid);
+
+      // 13e. Unlink channel endpoint
+      const chDeleteRes = await fetch(`${chBaseUrl}/api/admin/bot/target-channel`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${chToken}` },
+      });
+      assert.equal(chDeleteRes.status, 200);
+      assert.equal(configStore.get().targetChannelJid, null);
+    } finally {
+      if (prevChannelAdminPass === undefined) {
+        delete process.env.ADMIN_PASSCODE;
+      } else {
+        process.env.ADMIN_PASSCODE = prevChannelAdminPass;
+      }
+      await new Promise<void>((resolve) => chServer.close(() => resolve()));
+    }
+    console.log('PASS Test 13');
+
+    console.log('\nALL 13 TESTS PASSED SUCCESSFULLY!');
   } finally {
     const botCleanup = whatsappBot as unknown as { sock: WASocket | null; state: string; connectedUser: unknown };
     botCleanup.sock = null;

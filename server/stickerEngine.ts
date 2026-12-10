@@ -114,8 +114,8 @@ export function injectWhatsAppExif(
 
   const exifMetadata: Record<string, unknown> = {
     'sticker-pack-id': crypto.createHash('md5').update(`${packName}:${packAuthor}`).digest('hex'),
-    'sticker-pack-name': packName || 'Neitan Studio',
-    'sticker-pack-publisher': packAuthor || 'Bot',
+    'sticker-pack-name': packName || 'Criado por Neitan',
+    'sticker-pack-publisher': packAuthor || 'natansoarex',
     emojis: ['🔥', '🎵'],
   };
   if (soundSha256) {

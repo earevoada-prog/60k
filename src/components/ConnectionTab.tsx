@@ -405,12 +405,12 @@ export function ConnectionTab({ adminToken, data, onStateUpdate }: ConnectionTab
           <p className="mt-1 text-xs text-zinc-400">Site + grupo em tempo real</p>
         </div>
         <div className="bg-[#121318] border border-zinc-800 rounded-xl p-4">
-          <p className="text-xs font-medium text-zinc-400">Boas-vindas enviadas</p>
+          <p className="text-xs font-medium text-zinc-400">Na fila agora</p>
           <p className="mt-1 text-2xl font-bold text-white font-mono tabular-nums">
-            {config.stats.welcomesSent}
+            {bot.queue.length}
           </p>
           <p className="mt-1 text-xs text-zinc-400 truncate">
-            {config.targetGroupName ? config.targetGroupName : 'Somente grupo ativo'}
+            {config.targetGroupName ? config.targetGroupName : `Máx. ${bot.maxQueueSize} pedidos`}
           </p>
         </div>
         <div className="bg-[#121318] border border-zinc-800 rounded-xl p-4">
