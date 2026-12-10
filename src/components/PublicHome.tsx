@@ -170,6 +170,7 @@ export function PublicHome({
   const submittingRef = useRef(false);
   const recentSubmissionsRef = useRef<Map<string, number>>(new Map());
   const trackedJobSignatureRef = useRef<string | null>(null);
+  const autoDisabledAudioRef = useRef(false);
 
   const selectedHasNoAudio = selectedMediaKind === 'photo' || selectedMediaKind === 'gif';
 
@@ -242,12 +243,53 @@ export function PublicHome({
     try {
       const parsed = new URL(rawUrl.trim());
       parsed.protocol = 'https:';
-      parsed.hostname = parsed.hostname.toLowerCase().replace(/^www\./, '');
+      const host = parsed.hostname.toLowerCase().replace(/^(?:www|m|mobile)\./, '');
+      parsed.hostname = host;
       parsed.hash = '';
+
+      if (
+        /^(?:[a-z0-9-]+\.)?(?:instagram\.com|instagr\.am|ddinstagram\.com|kkinstagram\.com|uuinstagram\.com|vxinstagram\.com|eeinstagram\.com|instagramez\.com)$/i.test(
+          host
+        )
+      ) {
+        const igMatch = parsed.pathname.match(/(?:^|\/)(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/i);
+        if (igMatch?.[1]) return `ig:shortcode:${igMatch[1]}`;
+      }
+
+      if (
+        /^(?:[a-z0-9-]+\.)?(?:x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|fixvx\.com|twittpr\.com|girlcockx\.com|cunnyx\.com|xtwitter\.com)$/i.test(
+          host
+        )
+      ) {
+        const xMatch = parsed.pathname.match(/\/status(?:es)?\/(\d+)/i);
+        if (xMatch?.[1]) return `x:status:${xMatch[1]}`;
+      }
+
+      if (
+        /^(?:[a-z0-9-]+\.)?(?:tiktok\.com|vxtiktok\.com|tiktxk\.com|tnktok\.com|tfxktok\.com)$/i.test(
+          host
+        )
+      ) {
+        const ttMatch = parsed.pathname.match(/\/(?:video|photo)\/(\d+)/i);
+        if (ttMatch?.[1]) return `tt:item:${ttMatch[1]}`;
+      }
+
+      if (host === 'youtu.be') {
+        const ytShort = parsed.pathname.split('/').filter(Boolean)[0];
+        if (ytShort) return `yt:video:${ytShort}`;
+      } else if (/^(?:[a-z0-9-]+\.)?youtube\.com$/i.test(host)) {
+        const ytPathMatch = parsed.pathname.match(/\/(?:shorts|live|embed|v)\/([A-Za-z0-9_-]{6,})/i);
+        if (ytPathMatch?.[1]) return `yt:video:${ytPathMatch[1]}`;
+        const vParam = parsed.searchParams.get('v');
+        if (vParam) return `yt:video:${vParam}`;
+      }
+
       const dropParams = new Set([
         'igsh',
         'igshid',
         'fbclid',
+        'si',
+        'feature',
         'is_from_webapp',
         'sender_device',
         'web_id',
@@ -351,15 +393,20 @@ export function PublicHome({
     setSelectedMediaKind(check.mediaKind);
 
     if (check.mediaKind === 'photo') {
+      autoDisabledAudioRef.current = true;
       setWithAudio(false);
       setAudioRestrictionNote(
         'Foto detectada — fotos não têm som, então só dá para fazer figurinha sem áudio.'
       );
     } else if (check.mediaKind === 'gif') {
+      autoDisabledAudioRef.current = true;
       setWithAudio(false);
       setAudioRestrictionNote(
         'GIF detectado — GIFs não têm som, então só dá para fazer figurinha sem áudio.'
       );
+    } else if (autoDisabledAudioRef.current) {
+      autoDisabledAudioRef.current = false;
+      setWithAudio(true);
     }
   }
 
@@ -380,6 +427,10 @@ export function PublicHome({
     setSelectedMediaKind(null);
     setAudioRestrictionNote(null);
     setUploadProgress(0);
+    if (autoDisabledAudioRef.current) {
+      autoDisabledAudioRef.current = false;
+      setWithAudio(true);
+    }
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
@@ -395,6 +446,7 @@ export function PublicHome({
       );
       return;
     }
+    autoDisabledAudioRef.current = false;
     setAudioRestrictionNote(null);
     if (submitError) setSubmitError(null);
     setWithAudio(true);
@@ -433,7 +485,7 @@ export function PublicHome({
         return;
       }
 
-      const fileSig = `file:${selectedFile.name}|${selectedFile.size}|${selectedFile.lastModified}|audio:${withAudio ? 1 : 0}`;
+      const fileSig = `file:${selectedFile.name}|${selectedFile.size}|${selectedFile.lastModified}`;
       if (
         trackedJob &&
         (trackedJob.status === 'queued' || trackedJob.status === 'processing') &&
@@ -455,7 +507,7 @@ export function PublicHome({
         const res = await submitUploadedSticker(selectedFile, withAudio, undefined, (pct) => {
           setUploadProgress(pct);
         });
-        recentSubmissionsRef.current.set(fileSig, Date.now() + 3 * 60 * 1000);
+        recentSubmissionsRef.current.set(fileSig, Date.now() + 5 * 60 * 1000);
         trackedJobSignatureRef.current = fileSig;
         setTrackedJobId(res.job.id);
         setTrackedJob(res.job);
@@ -483,7 +535,7 @@ export function PublicHome({
       return;
     }
 
-    const linkSig = `link:${canonicalizeClientUrl(trimmedUrl)}|audio:${withAudio ? 1 : 0}`;
+    const linkSig = `link:${canonicalizeClientUrl(trimmedUrl)}`;
     if (
       trackedJob &&
       (trackedJob.status === 'queued' || trackedJob.status === 'processing') &&
@@ -505,7 +557,7 @@ export function PublicHome({
         url: trimmedUrl,
         withAudio,
       });
-      recentSubmissionsRef.current.set(linkSig, Date.now() + 3 * 60 * 1000);
+      recentSubmissionsRef.current.set(linkSig, Date.now() + 5 * 60 * 1000);
       trackedJobSignatureRef.current = linkSig;
       setTrackedJobId(res.job.id);
       setTrackedJob(res.job);
@@ -633,6 +685,10 @@ export function PublicHome({
                   setSubmitError(null);
                   setPasteNotice(null);
                   setAudioRestrictionNote(null);
+                  if (autoDisabledAudioRef.current) {
+                    autoDisabledAudioRef.current = false;
+                    setWithAudio(true);
+                  }
                 }}
                 className={`py-2 px-3 rounded-lg text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
                   inputMode === 'link'
@@ -823,6 +879,7 @@ export function PublicHome({
               <button
                 type="button"
                 onClick={() => {
+                  autoDisabledAudioRef.current = false;
                   setWithAudio(false);
                   if (submitError) setSubmitError(null);
                 }}

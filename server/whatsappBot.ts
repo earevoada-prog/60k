@@ -37,8 +37,9 @@ const AUTH_DIR = path.join(DATA_DIR, 'auth_info');
 const ERRORS_PATH = path.join(DATA_DIR, 'errors.json');
 const TMP_DIR = path.resolve(process.cwd(), 'tmp');
 const ATTEMPT_WATCHDOG_MS = 90000;
-const REQUESTER_DEDUP_TTL_MS = 3 * 60 * 1000;
-const OUTPUT_HASH_DEDUP_TTL_MS = 45 * 1000;
+const REQUESTER_DEDUP_TTL_MS = 5 * 60 * 1000;
+const GROUP_SOURCE_DEDUP_TTL_MS = 10 * 60 * 1000;
+const OUTPUT_HASH_DEDUP_TTL_MS = 10 * 60 * 1000;
 const WA_MSG_DEDUP_TTL_MS = 10 * 60 * 1000;
 
 let audioStickerProtoHookInstalled = false;
@@ -114,16 +115,67 @@ export async function computeWhatsAppAudioSidecar(
   return Uint8Array.from(Buffer.concat(sidecarChunks));
 }
 
-function canonicalizeSocialUrlForDedup(rawUrl: string): string {
+export function canonicalizeSocialUrlForDedup(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl.trim());
     parsed.protocol = 'https:';
-    parsed.hostname = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    const host = parsed.hostname.toLowerCase().replace(/^(?:www|m|mobile)\./, '');
+    parsed.hostname = host;
     parsed.hash = '';
+
+    // Normalize all Instagram mirror/path variants (?/p/CODE, /reel/CODE, /reels/CODE, kkinstagram, etc.)
+    if (
+      /^(?:[a-z0-9-]+\.)?(?:instagram\.com|instagr\.am|ddinstagram\.com|kkinstagram\.com|uuinstagram\.com|vxinstagram\.com|eeinstagram\.com|instagramez\.com)$/i.test(
+        host
+      )
+    ) {
+      const igMatch = parsed.pathname.match(/(?:^|\/)(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/i);
+      if (igMatch?.[1]) {
+        return `ig:shortcode:${igMatch[1]}`;
+      }
+    }
+
+    // Normalize all X / Twitter mirror/handle variants to canonical tweet status ID
+    if (
+      /^(?:[a-z0-9-]+\.)?(?:x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|fixvx\.com|twittpr\.com|girlcockx\.com|cunnyx\.com|xtwitter\.com)$/i.test(
+        host
+      )
+    ) {
+      const xMatch = parsed.pathname.match(/\/status(?:es)?\/(\d+)/i);
+      if (xMatch?.[1]) {
+        return `x:status:${xMatch[1]}`;
+      }
+    }
+
+    // Normalize TikTok / vxtiktok variants to canonical item ID
+    if (
+      /^(?:[a-z0-9-]+\.)?(?:tiktok\.com|vxtiktok\.com|tiktxk\.com|tnktok\.com|tfxktok\.com)$/i.test(
+        host
+      )
+    ) {
+      const ttMatch = parsed.pathname.match(/\/(?:video|photo)\/(\d+)/i);
+      if (ttMatch?.[1]) {
+        return `tt:item:${ttMatch[1]}`;
+      }
+    }
+
+    // Normalize YouTube / Shorts / youtu.be variants to canonical video ID
+    if (host === 'youtu.be') {
+      const ytShort = parsed.pathname.split('/').filter(Boolean)[0];
+      if (ytShort) return `yt:video:${ytShort}`;
+    } else if (/^(?:[a-z0-9-]+\.)?youtube\.com$/i.test(host)) {
+      const ytPathMatch = parsed.pathname.match(/\/(?:shorts|live|embed|v)\/([A-Za-z0-9_-]{6,})/i);
+      if (ytPathMatch?.[1]) return `yt:video:${ytPathMatch[1]}`;
+      const vParam = parsed.searchParams.get('v');
+      if (vParam) return `yt:video:${vParam}`;
+    }
+
     const dropParams = new Set([
       'igsh',
       'igshid',
       'fbclid',
+      'si',
+      'feature',
       'is_from_webapp',
       'sender_device',
       'web_id',
@@ -276,6 +328,7 @@ interface InternalQueueJob {
   localIsVideo?: boolean;
   withAudio: boolean;
   framing: StickerFraming;
+  sourceKey?: string;
   dedupKey?: string;
   requesterKey?: string;
   dispatchedToWhatsApp?: boolean;
@@ -519,8 +572,10 @@ export function isRetryableJobError(err: unknown): boolean {
     'erro 404',
     'erro 406',
     'anti-duplicidade',
+    'evitar figurinha duplicada',
     'já está na fila',
     'já enviou essa mesma figurinha',
+    'já foi enviada no grupo',
   ];
   return !nonRetryablePatterns.some((pattern) => msg.includes(pattern));
 }
@@ -823,6 +878,7 @@ class WhatsAppBotManager extends EventEmitter {
   private webIpCooldowns = new Map<string, number>();
   private processedWaMsgIds = new Map<string, number>();
   private recentRequesterStickers = new Map<string, number>();
+  private recentGroupSources = new Map<string, number>();
   private recentSentOutputHashes = new Map<string, number>();
   private sentJobIds = new Map<string, number>();
   private pendingAckWaiters = new Map<
@@ -850,13 +906,36 @@ class WhatsAppBotManager extends EventEmitter {
     }
   }
 
-  private findActiveDuplicateJob(dedupKey: string, requesterKey?: string): InternalQueueJob | undefined {
-    if (!dedupKey) return undefined;
+  private findActiveDuplicateJob(
+    dedupKey: string,
+    requesterKey?: string,
+    sourceKey?: string,
+    groupJid?: string
+  ): InternalQueueJob | undefined {
+    if (!dedupKey && !sourceKey) return undefined;
     return this.requestQueue.find((j) => {
-      if (j.dedupKey !== dedupKey) return false;
+      if (sourceKey && groupJid && j.groupJid === groupJid && j.sourceKey === sourceKey) {
+        return true;
+      }
+      if (!dedupKey || j.dedupKey !== dedupKey) return false;
       if (requesterKey && j.requesterKey && j.requesterKey !== requesterKey) return false;
       return true;
     });
+  }
+
+  private hasRecentGroupSource(groupJid?: string, sourceKey?: string): boolean {
+    if (!groupJid || !sourceKey) return false;
+    const now = Date.now();
+    this.pruneExpiredMap(this.recentGroupSources, now, 1000);
+    const exp = this.recentGroupSources.get(`${groupJid}::${sourceKey}`);
+    return Boolean(exp && exp > now);
+  }
+
+  private recordRecentGroupSource(groupJid?: string, sourceKey?: string): void {
+    if (!groupJid || !sourceKey) return;
+    const now = Date.now();
+    this.pruneExpiredMap(this.recentGroupSources, now, 1000);
+    this.recentGroupSources.set(`${groupJid}::${sourceKey}`, now + GROUP_SOURCE_DEDUP_TTL_MS);
   }
 
   private hasRecentRequesterSticker(requesterKey: string, dedupKey: string): boolean {
@@ -2918,12 +2997,12 @@ class WhatsAppBotManager extends EventEmitter {
     jid: string;
     buildMessage: () => WAMessage;
     jobId?: string;
-    outputDedupKey: string;
+    outputDedupKeys: string[];
     initialMeta: GroupMetadata;
     signal?: AbortSignal;
     onBeforeRelay?: () => void;
   }): Promise<void> {
-    const { jid, buildMessage, jobId, outputDedupKey, initialMeta, signal, onBeforeRelay } = params;
+    const { jid, buildMessage, jobId, outputDedupKeys, initialMeta, signal, onBeforeRelay } = params;
 
     await this.withGroupSendLock(jid, async () => {
       throwIfJobAborted(signal);
@@ -2933,11 +3012,28 @@ class WhatsAppBotManager extends EventEmitter {
       if (jobId && (this.sentJobIds.get(jobId) || 0) > lockNow) {
         return;
       }
-      if ((this.recentSentOutputHashes.get(outputDedupKey) || 0) > lockNow) {
+      if (outputDedupKeys.some((k) => (this.recentSentOutputHashes.get(k) || 0) > lockNow)) {
         throw new Error('Proteção anti-duplicidade: esta mesma figurinha acabou de ser enviada no grupo.');
       }
 
-      const attemptRelay = async (waMessage: WAMessage, freshMode: boolean): Promise<void> => {
+      const markOutputHashesSent = (doneAt: number) => {
+        if (jobId) this.sentJobIds.set(jobId, doneAt + 5 * 60 * 1000);
+        for (const k of outputDedupKeys) {
+          this.recentSentOutputHashes.set(k, doneAt + OUTPUT_HASH_DEDUP_TTL_MS);
+        }
+      };
+
+      const clearOutputHashes = () => {
+        if (jobId) this.sentJobIds.delete(jobId);
+        for (const k of outputDedupKeys) {
+          this.recentSentOutputHashes.delete(k);
+        }
+      };
+
+      const attemptRelay = async (
+        waMessage: WAMessage,
+        freshMode: boolean
+      ): Promise<{ wireTransmitted: boolean; serverRejected: boolean }> => {
         const msgId = waMessage.key?.id;
         if (!msgId || !waMessage.message) {
           throw new Error('Mensagem de figurinha inválida para envio no grupo.');
@@ -2948,7 +3044,8 @@ class WhatsAppBotManager extends EventEmitter {
           message: waMessage.message,
         });
 
-        const ackWaiter = this.createServerAckWaiter(msgId, jid, 15000, true);
+        const ackWaiter = this.createServerAckWaiter(msgId, jid, 22000, true);
+        let wireTransmitted = false;
         let relayTimer: NodeJS.Timeout | undefined;
         try {
           await Promise.race([
@@ -2958,20 +3055,27 @@ class WhatsAppBotManager extends EventEmitter {
                 useCachedGroupMetadata: !freshMode,
                 useUserDevicesCache: !freshMode,
               });
+              wireTransmitted = true;
               ackWaiter.startAckTimer();
               await ackWaiter.promise;
             })(),
             new Promise<never>((_, reject) => {
               relayTimer = setTimeout(
                 () => reject(new Error('Tempo limite ao entregar figurinha no grupo.')),
-                45000
+                52000
               );
               relayTimer.unref();
             }),
           ]);
+          return { wireTransmitted, serverRejected: false };
         } catch (err) {
           ackWaiter.cancel();
-          throw err;
+          const msg = (err as Error)?.message || '';
+          const serverRejected = /WhatsApp recusou|WhatsApp marcou a entrega|erro \d{3}/i.test(msg);
+          throw Object.assign(err instanceof Error ? err : new Error(String(err)), {
+            _wireTransmitted: wireTransmitted,
+            _serverRejected: serverRejected,
+          });
         } finally {
           if (relayTimer) clearTimeout(relayTimer);
         }
@@ -2980,16 +3084,31 @@ class WhatsAppBotManager extends EventEmitter {
       const firstMsg = buildMessage();
       try {
         await attemptRelay(firstMsg, false);
-        const doneAt = Date.now();
-        if (jobId) this.sentJobIds.set(jobId, doneAt + 5 * 60 * 1000);
-        this.recentSentOutputHashes.set(outputDedupKey, doneAt + OUTPUT_HASH_DEDUP_TTL_MS);
+        markOutputHashesSent(Date.now());
         onBeforeRelay?.();
       } catch (err) {
         if (this.isWhatsAppRateLimitError(err)) {
           this.triggerGlobalSafetyCooldown();
         }
-        if (jobId) this.sentJobIds.delete(jobId);
-        this.recentSentOutputHashes.delete(outputDedupKey);
+        const wireTransmitted = Boolean((err as { _wireTransmitted?: boolean })._wireTransmitted);
+        const serverRejected = Boolean((err as { _serverRejected?: boolean })._serverRejected);
+
+        if (wireTransmitted && !serverRejected) {
+          // Stanza was already sent over the live WebSocket and WhatsApp did NOT reject it;
+          // retrying with a new msgId could deliver a duplicate sticker to the group.
+          markOutputHashesSent(Date.now());
+          onBeforeRelay?.();
+          this.addLog(
+            'warn',
+            `Figurinha transmitida ao WhatsApp sem ACK rápido (${(err as Error)?.message || 'timeout'}); reenvio bloqueado para evitar figurinha duplicada.`,
+            initialMeta.subject || jid
+          );
+          throw new Error(
+            'O WhatsApp demorou para confirmar o recebimento no grupo. Para evitar figurinha duplicada, o reenvio automático foi bloqueado.'
+          );
+        }
+
+        clearOutputHashes();
 
         const errMsg = (err as Error)?.message || '';
         const canRecoverLiveSock = Boolean(
@@ -3022,9 +3141,7 @@ class WhatsAppBotManager extends EventEmitter {
 
         const retryMsg = buildMessage();
         await attemptRelay(retryMsg, true);
-        const retryDoneAt = Date.now();
-        if (jobId) this.sentJobIds.set(jobId, retryDoneAt + 5 * 60 * 1000);
-        this.recentSentOutputHashes.set(outputDedupKey, retryDoneAt + OUTPUT_HASH_DEDUP_TTL_MS);
+        markOutputHashesSent(Date.now());
         onBeforeRelay?.();
       }
     });
@@ -3063,6 +3180,8 @@ class WhatsAppBotManager extends EventEmitter {
         ? crypto.createHash('sha256').update(audioBuffer).digest('hex').slice(0, 16)
         : 'noaudio';
     const outputDedupKey = `${jid}::${webpHash}::${audioHash}`;
+    const webpDedupKey = `${jid}::webp:${webpHash}`;
+    const outputDedupKeys = [outputDedupKey, webpDedupKey];
 
     const nowPre = Date.now();
     this.pruneExpiredMap(this.sentJobIds, nowPre, 500);
@@ -3070,7 +3189,7 @@ class WhatsAppBotManager extends EventEmitter {
     if (jobId && (this.sentJobIds.get(jobId) || 0) > nowPre) {
       return { sentAudio: Boolean(audioBuffer && audioBuffer.length > 0) };
     }
-    if ((this.recentSentOutputHashes.get(outputDedupKey) || 0) > nowPre) {
+    if (outputDedupKeys.some((k) => (this.recentSentOutputHashes.get(k) || 0) > nowPre)) {
       throw new Error('Proteção anti-duplicidade: esta mesma figurinha acabou de ser enviada no grupo.');
     }
 
@@ -3149,7 +3268,7 @@ class WhatsAppBotManager extends EventEmitter {
         jid,
         buildMessage: buildAudioStickerMsg,
         jobId,
-        outputDedupKey,
+        outputDedupKeys,
         initialMeta: verifiedGroupMeta,
         signal,
         onBeforeRelay,
@@ -3197,7 +3316,7 @@ class WhatsAppBotManager extends EventEmitter {
       jid,
       buildMessage: buildPlainStickerMsg,
       jobId,
-      outputDedupKey,
+      outputDedupKeys,
       initialMeta: verifiedGroupMeta,
       signal,
       onBeforeRelay,
@@ -3411,18 +3530,21 @@ class WhatsAppBotManager extends EventEmitter {
       }
     }
 
+    let sourceKey: string | undefined;
     let dedupKey: string | undefined;
     if (socialUrl) {
-      dedupKey = `link:${canonicalizeSocialUrlForDedup(socialUrl)}|audio:${isAudioCmd ? 1 : 0}`;
+      sourceKey = `link:${canonicalizeSocialUrlForDedup(socialUrl)}`;
+      dedupKey = `${sourceKey}|audio:${isAudioCmd ? 1 : 0}`;
     } else if (mediaMsg) {
       const mediaSha = extractWaMediaSha256(mediaMsg);
       if (mediaSha) {
-        dedupKey = `wa:${mediaSha}|audio:${isAudioCmd ? 1 : 0}`;
+        sourceKey = `wa:${mediaSha}`;
+        dedupKey = `${sourceKey}|audio:${isAudioCmd ? 1 : 0}`;
       }
     }
 
     if (dedupKey) {
-      if (this.findActiveDuplicateJob(dedupKey)) {
+      if (this.findActiveDuplicateJob(dedupKey, undefined, sourceKey, jid)) {
         await this.withGroupSendLock(jid, async () => {
           await sock.sendMessage(jid, { react: { text: '⏳', key: msg.key } }, { useCachedGroupMetadata: true }).catch(() => {});
           await sock.sendMessage(
@@ -3434,11 +3556,11 @@ class WhatsAppBotManager extends EventEmitter {
         this.addLog('warn', `Pedido duplicado ignorado (já na fila): ${dedupKey.slice(0, 48)}`, group.name);
         return;
       }
-      if (this.hasRecentRequesterSticker(senderId, dedupKey)) {
+      if (this.hasRecentGroupSource(jid, sourceKey) || this.hasRecentRequesterSticker(senderId, dedupKey)) {
         await this.withGroupSendLock(jid, () =>
           sock.sendMessage(
             jid,
-            { text: 'Você já enviou essa mesma figurinha há pouco. Escolha outra mídia ou aguarde alguns minutos.' },
+            { text: 'Essa mesma figurinha já foi enviada no grupo há pouco. Escolha outra mídia.' },
             { quoted: msg, useCachedGroupMetadata: true }
           )
         ).catch(() => {});
@@ -3505,6 +3627,7 @@ class WhatsAppBotManager extends EventEmitter {
       originalFileName: docFileName,
       withAudio: isAudioCmd,
       framing: cfg.defaultFraming,
+      sourceKey,
       dedupKey,
       requesterKey: senderId,
     };
@@ -3577,12 +3700,16 @@ class WhatsAppBotManager extends EventEmitter {
       );
     }
 
-    const dedupKey = `link:${canonicalizeSocialUrlForDedup(check.url.toString())}|audio:${params.withAudio ? 1 : 0}`;
-    if (this.findActiveDuplicateJob(dedupKey)) {
+    const sourceKey = `link:${canonicalizeSocialUrlForDedup(check.url.toString())}`;
+    const dedupKey = `${sourceKey}|audio:${params.withAudio ? 1 : 0}`;
+    if (this.findActiveDuplicateJob(dedupKey, undefined, sourceKey, cfg.targetGroupJid)) {
       throw new Error('Essa mesma figurinha já está na fila sendo feita. Aguarde a entrega no grupo.');
     }
-    if (this.hasRecentRequesterSticker(ipKey, dedupKey)) {
-      throw new Error('Você já enviou essa mesma figurinha há pouco. Escolha outro link ou aguarde alguns minutos.');
+    if (
+      this.hasRecentGroupSource(cfg.targetGroupJid, sourceKey) ||
+      this.hasRecentRequesterSticker(ipKey, dedupKey)
+    ) {
+      throw new Error('Essa mesma figurinha já foi enviada no grupo há pouco. Escolha outro link ou aguarde alguns minutos.');
     }
 
     this.webIpCooldowns.set(ipKey, now);
@@ -3614,6 +3741,7 @@ class WhatsAppBotManager extends EventEmitter {
       mediaMsg: null,
       withAudio: Boolean(params.withAudio),
       framing: cfg.defaultFraming,
+      sourceKey,
       dedupKey,
       requesterKey: ipKey,
     };
@@ -3711,15 +3839,17 @@ class WhatsAppBotManager extends EventEmitter {
       );
     }
 
-    const dedupKey = params.fileHash
-      ? `upload:${params.fileHash}|audio:${params.withAudio ? 1 : 0}`
-      : undefined;
+    const sourceKey = params.fileHash ? `upload:${params.fileHash}` : undefined;
+    const dedupKey = sourceKey ? `${sourceKey}|audio:${params.withAudio ? 1 : 0}` : undefined;
     if (dedupKey) {
-      if (this.findActiveDuplicateJob(dedupKey)) {
+      if (this.findActiveDuplicateJob(dedupKey, undefined, sourceKey, cfg.targetGroupJid)) {
         throw new Error('Essa mesma figurinha já está na fila sendo feita. Aguarde a entrega no grupo.');
       }
-      if (this.hasRecentRequesterSticker(ipKey, dedupKey)) {
-        throw new Error('Você já enviou essa mesma figurinha há pouco. Escolha outro arquivo ou aguarde alguns minutos.');
+      if (
+        this.hasRecentGroupSource(cfg.targetGroupJid, sourceKey) ||
+        this.hasRecentRequesterSticker(ipKey, dedupKey)
+      ) {
+        throw new Error('Essa mesma figurinha já foi enviada no grupo há pouco. Escolha outro arquivo ou aguarde alguns minutos.');
       }
     }
 
@@ -3756,6 +3886,7 @@ class WhatsAppBotManager extends EventEmitter {
       localIsVideo: params.isVideo,
       withAudio: Boolean(params.withAudio),
       framing: cfg.defaultFraming,
+      sourceKey,
       dedupKey,
       requesterKey: ipKey,
     };
@@ -4067,6 +4198,7 @@ class WhatsAppBotManager extends EventEmitter {
         }
       );
       this.recordRecentRequesterSticker(job.requesterKey, job.dedupKey);
+      this.recordRecentGroupSource(job.groupJid, job.sourceKey);
       const sendMs = Date.now() - sendStart;
       const totalMs = Date.now() - totalStart;
 

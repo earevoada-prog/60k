@@ -160,9 +160,13 @@ async function main() {
 
   const { buildSticker } = await import('../server/stickerEngine.ts');
   const { configStore } = await import('../server/configStore.ts');
-  const { classifyJobError, computeWhatsAppAudioSidecar, installAudioStickerProtoHook, whatsappBot } = await import(
-    '../server/whatsappBot.ts'
-  );
+  const {
+    canonicalizeSocialUrlForDedup,
+    classifyJobError,
+    computeWhatsAppAudioSidecar,
+    installAudioStickerProtoHook,
+    whatsappBot,
+  } = await import('../server/whatsappBot.ts');
   const { createExpressApp } = await import('../server.ts');
 
   const testFiles: string[] = [];
@@ -1040,7 +1044,190 @@ async function main() {
     assert.equal(igLoginBlock.category, 'download_blocked');
     console.log('PASS Test 10');
 
-    console.log('\nALL 10 TESTS PASSED SUCCESSFULLY!');
+    // =========================================================================
+    // TEST 11: Canonical Link Dedup, Silent-Audio Rejection & Wire No-ACK Anti-Dup
+    // =========================================================================
+    console.log('Running Test 11: Canonical URL dedup, silent-AAC rejection & anti-duplicate wire protection...');
+    assert.equal(
+      canonicalizeSocialUrlForDedup('https://www.instagram.com/reel/ABC123xyz/?igsh=foo'),
+      'ig:shortcode:ABC123xyz'
+    );
+    assert.equal(
+      canonicalizeSocialUrlForDedup('https://kkinstagram.com/p/ABC123xyz/'),
+      'ig:shortcode:ABC123xyz'
+    );
+    assert.equal(
+      canonicalizeSocialUrlForDedup('https://ddinstagram.com/reels/ABC123xyz?utm_source=ig'),
+      'ig:shortcode:ABC123xyz'
+    );
+    assert.equal(
+      canonicalizeSocialUrlForDedup('https://vxtwitter.com/someone/status/190000123456/?s=20'),
+      'x:status:190000123456'
+    );
+    assert.equal(
+      canonicalizeSocialUrlForDedup('https://vxtiktok.com/@user/video/7400123456789?is_from_webapp=1'),
+      'tt:item:7400123456789'
+    );
+    assert.equal(
+      canonicalizeSocialUrlForDedup('https://youtu.be/dQw4w9WgXcQ?si=test'),
+      canonicalizeSocialUrlForDedup('https://www.youtube.com/shorts/dQw4w9WgXcQ')
+    );
+
+    // 11b: Video with a pure-silence AAC track (anullsrc) must be rejected when withAudio=true
+    const mutedTrackMp4 = trackTmp(`test_muted_aac_${Date.now()}.mp4`);
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=purple:size=320x240:rate=12:duration=2',
+      '-f',
+      'lavfi',
+      '-i',
+      'anullsrc=channel_layout=stereo:sample_rate=44100:duration=2',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '64k',
+      '-shortest',
+      mutedTrackMp4,
+    ]);
+    await assert.rejects(
+      () =>
+        buildSticker({
+          inputPath: mutedTrackMp4,
+          framing: 'contain',
+          withAudio: true,
+          packName: 'Teste Pack',
+          packAuthor: 'Neitan',
+          optimization: configStore.get().optimization,
+        }),
+      /Proteção de áudio/i,
+      'Video with pure digital silence audio track must be rejected when withAudio=true'
+    );
+    const mutedNoAudioRes = await buildSticker({
+      inputPath: mutedTrackMp4,
+      framing: 'contain',
+      withAudio: false,
+      packName: 'Teste Pack',
+      packAuthor: 'Neitan',
+      optimization: configStore.get().optimization,
+    });
+    assert.equal(mutedNoAudioRes.hasAudio, false);
+
+    // 11c: Wire-transmitted ACK timeout must NOT re-relay a second msgId and must block immediate duplicate WebP
+    const origCreateAckWaiter = botInternal.createServerAckWaiter.bind(whatsappBot);
+    let noAckRelayCount = 0;
+    const noAckSock = createFakeSocket({
+      groups: groupsMap,
+      onRelay: async () => {
+        noAckRelayCount += 1;
+        // Intentionally never send server ACK
+      },
+    });
+    const dedupPng = trackTmp(`test_dedup_wire_${Date.now()}.png`);
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=orange:size=400x400',
+      '-frames:v',
+      '1',
+      dedupPng,
+    ]);
+    const dedupSticker = await buildSticker({
+      inputPath: dedupPng,
+      knownIsStaticImage: true,
+      framing: 'contain',
+      withAudio: false,
+      packName: 'Teste Pack',
+      packAuthor: 'Neitan',
+      optimization: configStore.get().optimization,
+    });
+
+    const botDedupPriv = whatsappBot as unknown as {
+      manualDisconnect: boolean;
+      connectedUser: { id: string; name: string } | null;
+      recentSentOutputHashes: Map<string, number>;
+    };
+    botDedupPriv.manualDisconnect = false;
+    botInternal.sock = noAckSock;
+    botInternal.state = 'connected';
+    botDedupPriv.connectedUser = { id: '5511999990000:1@s.whatsapp.net', name: 'Bot Dedup' };
+    botInternal.groupMetadataCache.clear();
+    configStore.setTargetGroup(validGroupJid, 'Grupo Oficial Teste');
+
+    (botInternal as unknown as {
+      createServerAckWaiter: (
+        msgId: string,
+        expectedJid?: string,
+        timeoutMs?: number,
+        deferTimer?: boolean
+      ) => { promise: Promise<void>; startAckTimer: () => void; cancel: () => void };
+    }).createServerAckWaiter = (msgId: string, expectedJid?: string, _timeoutMs?: number, deferTimer?: boolean) =>
+      (origCreateAckWaiter as unknown as (
+        msgId: string,
+        expectedJid?: string,
+        timeoutMs?: number,
+        deferTimer?: boolean
+      ) => { promise: Promise<void>; startAckTimer: () => void; cancel: () => void })(
+        msgId,
+        expectedJid,
+        120,
+        deferTimer
+      );
+    try {
+      let wireBeforeRelayCalled = false;
+      await assert.rejects(
+        () =>
+          whatsappBot.sendStickerToGroup(
+            validGroupJid,
+            dedupSticker.webpBuffer,
+            null,
+            undefined,
+            false,
+            0,
+            undefined,
+            false,
+            'job_wire_timeout_1',
+            () => {
+              wireBeforeRelayCalled = true;
+            }
+          ),
+        /evitar figurinha duplicada/i
+      );
+      assert.equal(noAckRelayCount, 1, 'Wire-transmitted stanza must never trigger a second relay');
+      assert.equal(wireBeforeRelayCalled, true, 'Wire-transmitted stanza must mark job dispatched');
+
+      // Second attempt with identical WebP output must be stopped immediately before relay
+      await assert.rejects(
+        () =>
+          whatsappBot.sendStickerToGroup(
+            validGroupJid,
+            dedupSticker.webpBuffer,
+            null,
+            undefined,
+            false,
+            0,
+            undefined,
+            false,
+            'job_wire_timeout_2_dup'
+          ),
+        /anti-duplicidade/i
+      );
+      assert.equal(noAckRelayCount, 1, 'Duplicate output hash must prevent second relay');
+    } finally {
+      botInternal.createServerAckWaiter = origCreateAckWaiter;
+      botDedupPriv.recentSentOutputHashes.clear();
+    }
+    console.log('PASS Test 11');
+
+    console.log('\nALL 11 TESTS PASSED SUCCESSFULLY!');
   } finally {
     const botCleanup = whatsappBot as unknown as { sock: WASocket | null; state: string; connectedUser: unknown };
     botCleanup.sock = null;

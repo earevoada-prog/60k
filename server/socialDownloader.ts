@@ -264,6 +264,96 @@ async function fetchTextWithTimeout(
   return { status: curlRes.status, text: curlRes.text };
 }
 
+async function curlPostText(
+  url: string,
+  formBody: string,
+  headers: Record<string, string> = {},
+  timeoutMs = REQUEST_TIMEOUT_MS,
+  externalSignal?: AbortSignal
+): Promise<{ status: number; text: string }> {
+  throwIfAborted(externalSignal);
+  const safeUrl = (await assertSafePublicHttpsUrl(url)).toString();
+  const ua = headers['User-Agent'] || headers['user-agent'] || CHROME_UA;
+  const args = [
+    '-4',
+    '-sS',
+    '--proto',
+    '=https',
+    '--max-redirs',
+    '3',
+    '--connect-timeout',
+    '4',
+    '--max-time',
+    String(Math.max(5, Math.ceil(timeoutMs / 1000))),
+    '-A',
+    ua,
+    '-w',
+    '\n%{http_code}',
+  ];
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'user-agent') continue;
+    args.push('-H', `${k}: ${v}`);
+  }
+  args.push('-d', formBody, safeUrl);
+
+  const { stdout } = await execFileAsync('curl', args, {
+    timeout: timeoutMs + 2000,
+    maxBuffer: 4 * 1024 * 1024,
+    signal: externalSignal,
+  });
+
+  const lastNl = stdout.lastIndexOf('\n');
+  if (lastNl === -1) {
+    return { status: 200, text: stdout };
+  }
+  const code = Number(stdout.slice(lastNl + 1).trim());
+  return {
+    status: Number.isFinite(code) && code >= 100 ? code : 200,
+    text: stdout.slice(0, lastNl),
+  };
+}
+
+async function postFormWithTimeout(
+  url: string,
+  fields: Record<string, string>,
+  headers: Record<string, string> = {},
+  timeoutMs = REQUEST_TIMEOUT_MS,
+  externalSignal?: AbortSignal
+): Promise<{ status: number; text: string }> {
+  throwIfAborted(externalSignal);
+  const safeUrl = (await assertSafePublicHttpsUrl(url)).toString();
+  const formBody = new URLSearchParams(fields).toString();
+  const mergedHeaders: Record<string, string> = {
+    'User-Agent': CHROME_UA,
+    'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+    'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
+    ...headers,
+  };
+
+  const fetchCapMs = Math.min(timeoutMs, 4800);
+  const { signal, cleanup } = combineAbortSignals(externalSignal, fetchCapMs);
+  try {
+    const res = await fetch(safeUrl, {
+      method: 'POST',
+      signal,
+      redirect: 'follow',
+      keepalive: false,
+      headers: mergedHeaders,
+      body: formBody,
+    });
+    const text = await res.text();
+    if (text.trim().length > 0 && res.status < 500) {
+      return { status: res.status, text };
+    }
+  } catch (err) {
+    if (externalSignal?.aborted) throw err;
+  } finally {
+    cleanup();
+  }
+
+  return curlPostText(safeUrl, formBody, mergedHeaders, timeoutMs, externalSignal);
+}
+
 function safeParseJsonText(raw: string): unknown {
   const trimmed = (raw || '').trim();
   if (!trimmed) {
@@ -796,36 +886,79 @@ async function raceResolversAndDownload(
   resolvers: Array<Promise<ResolvedMediaCandidate[]>>,
   platform: SupportedPlatform,
   requireVideo: boolean,
-  tryDownloadCandidate: (cand: ResolvedMediaCandidate) => Promise<DownloadedMedia | null>,
+  tryDownloadCandidate: (cand: ResolvedMediaCandidate, candSignal?: AbortSignal) => Promise<DownloadedMedia | null>,
   externalSignal?: AbortSignal
 ): Promise<{ hit: DownloadedMedia | null; sawImageOnly: boolean }> {
   const seen = new Set<string>();
-  let downloadQueue: Promise<DownloadedMedia | null> = Promise.resolve(null);
+  const pendingCandidates: ResolvedMediaCandidate[] = [];
+  let activeDownloads = 0;
   let winner: DownloadedMedia | null = null;
   let sawImageOnly = false;
+  const raceController = new AbortController();
+
+  const onExternalAbortForRace = () => {
+    raceController.abort(externalSignal?.reason || new Error('Download cancelado por tempo limite.'));
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      onExternalAbortForRace();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbortForRace, { once: true });
+    }
+  }
 
   const hit = await new Promise<DownloadedMedia | null>((resolve) => {
     let settled = false;
-    let remaining = resolvers.length;
+    let remainingResolvers = resolvers.length;
 
     const finish = (result: DownloadedMedia | null) => {
       if (settled) return;
       settled = true;
+      externalSignal?.removeEventListener('abort', onExternalAbortForRace);
+      if (result) {
+        raceController.abort(new Error('Candidato vencedor já encontrado.'));
+      }
       resolve(result);
     };
 
-    if (remaining === 0) {
+    const maybeFinish = () => {
+      if (!settled && remainingResolvers === 0 && pendingCandidates.length === 0 && activeDownloads === 0) {
+        finish(winner);
+      }
+    };
+
+    const pumpDownloads = () => {
+      while (!settled && !externalSignal?.aborted && activeDownloads < 2 && pendingCandidates.length > 0) {
+        const cand = pendingCandidates.shift()!;
+        activeDownloads += 1;
+        tryDownloadCandidate(cand, raceController.signal)
+          .catch(() => null)
+          .then((downloaded) => {
+            activeDownloads -= 1;
+            if (downloaded) {
+              if (!settled) {
+                winner = downloaded;
+                finish(downloaded);
+                return;
+              }
+              safeUnlink(downloaded.filePath);
+              safeUnlink(downloaded.audioFilePath);
+              return;
+            }
+            pumpDownloads();
+            maybeFinish();
+          });
+      }
+    };
+
+    if (remainingResolvers === 0) {
       finish(null);
       return;
     }
 
-    const onAbort = () => finish(null);
-    if (externalSignal) {
-      if (externalSignal.aborted) {
-        finish(null);
-        return;
-      }
-      externalSignal.addEventListener('abort', onAbort, { once: true });
+    if (externalSignal?.aborted) {
+      finish(null);
+      return;
     }
 
     for (const p of resolvers) {
@@ -839,30 +972,17 @@ async function raceResolversAndDownload(
           }
           if (seen.has(cand.mediaUrl)) continue;
           seen.add(cand.mediaUrl);
-
-          downloadQueue = downloadQueue.then(async (prevWinner) => {
-            if (prevWinner || settled || externalSignal?.aborted) return prevWinner;
-            const downloaded = await tryDownloadCandidate(cand).catch(() => null);
-            if (downloaded && !settled) {
-              winner = downloaded;
-              externalSignal?.removeEventListener('abort', onAbort);
-              finish(downloaded);
-            }
-            return downloaded;
-          });
+          pendingCandidates.push(cand);
         }
+        pumpDownloads();
       }).finally(() => {
-        remaining -= 1;
-        if (remaining === 0) {
-          downloadQueue.finally(() => {
-            externalSignal?.removeEventListener('abort', onAbort);
-            finish(winner);
-          });
-        }
+        remainingResolvers -= 1;
+        maybeFinish();
       });
     }
   });
 
+  externalSignal?.removeEventListener('abort', onExternalAbortForRace);
   throwIfAborted(externalSignal);
   return { hit, sawImageOnly };
 }
@@ -1031,7 +1151,7 @@ async function resolveAndDownloadX(
   targetUrl: URL,
   maxBytes: number,
   requireVideo: boolean,
-  tryDownload: (cand: ResolvedMediaCandidate, plat: SupportedPlatform) => Promise<DownloadedMedia | null>,
+  tryDownload: (cand: ResolvedMediaCandidate, plat: SupportedPlatform, candSignal?: AbortSignal) => Promise<DownloadedMedia | null>,
   externalSignal?: AbortSignal
 ): Promise<{ hit: DownloadedMedia | null; sawImageOnly: boolean; canonicalUrl: URL }> {
   const statusMatch = targetUrl.pathname.match(/(?:^|\/)(?:status|statuses)\/(\d+)/i);
@@ -1215,7 +1335,7 @@ async function resolveAndDownloadX(
     resolvers,
     'x',
     requireVideo,
-    (cand) => tryDownload(cand, 'x'),
+    (cand, candSignal) => tryDownload(cand, 'x', candSignal),
     externalSignal
   );
   return { ...res, canonicalUrl };
@@ -1360,7 +1480,7 @@ async function resolveTikTokCandidates(
         };
 
         if (data.code === 0 && data.data) {
-          const rawOrdered = [data.data.play, data.data.hdplay, data.data.wmplay];
+          const rawOrdered = [data.data.hdplay, data.data.play, data.data.wmplay];
           const vidUrls = rawOrdered.filter(
             (u): u is string =>
               typeof u === 'string' && u.length > 0 && !/\.(?:mp3|m4a|aac|ogg)(?:\?|$)/i.test(u)
@@ -1400,6 +1520,13 @@ async function resolveTikTokCandidates(
     } catch (err) {
       if (externalSignal?.aborted) throw err;
     }
+  }
+
+  try {
+    const snapSaveTt = await resolveViaSnapSaveApp(targetUrl, true, externalSignal);
+    for (const c of snapSaveTt) addCandidate(c);
+  } catch (err) {
+    if (externalSignal?.aborted) throw err;
   }
 
   throwIfAborted(externalSignal);
@@ -1480,6 +1607,224 @@ async function resolveViaCobalt(
     return { mediaUrl: data.picker[0].url, isVideo: data.picker[0].type !== 'photo' };
   }
   return null;
+}
+
+function isBlockedAdOrWrapperUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase();
+    return (
+      host === 'kkclip.com' ||
+      host.endsWith('.kkclip.com') ||
+      host === 'effectivegatecpm.com' ||
+      host.endsWith('.effectivegatecpm.com') ||
+      host === 'play.google.com' ||
+      host === 'i.ibb.co' ||
+      host === 'ibb.co' ||
+      host === 'snapinsta.im' ||
+      host === 'snapsave.app'
+    );
+  } catch {
+    return true;
+  }
+}
+
+function decodeSnapSaveObfuscation(body: string): string | null {
+  const m = body.match(/\("([^"]+)",\s*\d+,\s*"([^"]+)",\s*(\d+),\s*(\d+),\s*\d+\)/);
+  if (!m) return null;
+  const [, h, n, tStr, eStr] = m;
+  const t = Number(tStr);
+  const e = Number(eStr);
+  if (!Number.isFinite(t) || !Number.isFinite(e) || e < 2 || e > 64 || n.length <= e) {
+    return null;
+  }
+  const delimiter = n[e];
+  const alphabet = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/'.slice(0, e);
+  let rawLatin1 = '';
+  for (let i = 0; i < h.length; i++) {
+    let segment = '';
+    while (i < h.length && h[i] !== delimiter) {
+      segment += h[i];
+      i += 1;
+    }
+    if (!segment) continue;
+    for (let j = 0; j < n.length; j++) {
+      segment = segment.split(n[j]).join(String(j));
+    }
+    let val = 0;
+    for (let k = 0; k < segment.length; k++) {
+      const idx = alphabet.indexOf(segment[segment.length - 1 - k]);
+      if (idx !== -1) {
+        val += idx * Math.pow(e, k);
+      }
+    }
+    const charCode = val - t;
+    if (charCode >= 0 && charCode <= 255) {
+      rawLatin1 += String.fromCharCode(charCode);
+    }
+  }
+  return Buffer.from(rawLatin1, 'latin1').toString('utf8');
+}
+
+function parseRapidCdnTokenMeta(rawUrl: string): { isVideo?: boolean } {
+  try {
+    const u = new URL(rawUrl);
+    const token = u.searchParams.get('token');
+    if (!token) return {};
+    const parts = token.split('.');
+    if (parts.length < 2) return {};
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+      filename?: string;
+      url?: string;
+    };
+    const hint = `${payload.filename || ''} ${payload.url || ''}`.toLowerCase();
+    if (/\.mp4\b|\/o1\/v\/|video/.test(hint)) return { isVideo: true };
+    if (/\.(?:jpe?g|png|webp)\b/.test(hint)) return { isVideo: false };
+  } catch {
+    // Ignore malformed JWT token
+  }
+  return {};
+}
+
+async function resolveViaSnapSaveApp(
+  targetUrl: URL,
+  allowImageFallback: boolean,
+  externalSignal?: AbortSignal
+): Promise<ResolvedMediaCandidate[]> {
+  throwIfAborted(externalSignal);
+  try {
+    const { status, text } = await postFormWithTimeout(
+      'https://snapsave.app/action.php?lang=en',
+      { url: targetUrl.toString() },
+      {
+        Origin: 'https://snapsave.app',
+        Referer: 'https://snapsave.app/',
+      },
+      8500,
+      externalSignal
+    );
+    if (status < 200 || status >= 400 || !text) return [];
+    const decoded = decodeSnapSaveObfuscation(text);
+    if (!decoded) return [];
+
+    const outScored: Array<{ cand: ResolvedMediaCandidate; score: number }> = [];
+    const seen = new Set<string>();
+    const items = decoded.split(/class=\\?"download-items\\?"/i).slice(1);
+    const blocks = items.length > 0 ? items : [decoded];
+
+    for (const block of blocks) {
+      const cleanBlock = block.replace(/\\"/g, '"').replace(/\\\//g, '/').replace(/&amp;/g, '&');
+      const blockHasVideoIcon = /icon-dlvideo|Download video/i.test(cleanBlock);
+      for (const m of cleanBlock.matchAll(/<a[^>]+href=["'](https:\/\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
+        const href = (m[1] || '').trim();
+        const label = (m[2] || '').replace(/<[^>]+>/g, '').trim();
+        if (!href || seen.has(href) || isBlockedAdOrWrapperUrl(href)) continue;
+        if (/Download Audio|mp3/i.test(label)) continue;
+        try {
+          await assertSafePublicHttpsUrl(href);
+        } catch {
+          continue;
+        }
+        const tokenMeta = parseRapidCdnTokenMeta(href);
+        const isVideo =
+          tokenMeta.isVideo !== undefined
+            ? tokenMeta.isVideo
+            : blockHasVideoIcon || /video|HD|SD/i.test(label)
+              ? !/Download Photo/i.test(label)
+              : !isImageExtensionUrl(href);
+        if (!isVideo && !allowImageFallback) continue;
+        seen.add(href);
+        let score = 10;
+        if (/\b(?:1080p?|full\s*hd)\b/i.test(label)) score = 40;
+        else if (/\b(?:720p?|hd)\b/i.test(label)) score = 30;
+        else if (/\bsd\b/i.test(label)) score = 5;
+        outScored.push({ cand: { mediaUrl: href, isVideo }, score });
+      }
+    }
+    outScored.sort((a, b) => b.score - a.score);
+    return outScored.map((entry) => entry.cand);
+  } catch (err) {
+    if (externalSignal?.aborted) throw err;
+    return [];
+  }
+}
+
+async function resolveViaSnapInstaIm(
+  targetUrl: URL,
+  allowImageFallback: boolean,
+  externalSignal?: AbortSignal
+): Promise<ResolvedMediaCandidate[]> {
+  throwIfAborted(externalSignal);
+  try {
+    const { status, text: html } = await postFormWithTimeout(
+      'https://snapinsta.im/process',
+      {
+        url: targetUrl.toString(),
+        scope: 'home',
+        locale: 'en',
+      },
+      {
+        Origin: 'https://snapinsta.im',
+        Referer: 'https://snapinsta.im/',
+      },
+      9000,
+      externalSignal
+    );
+    if (status < 200 || status >= 400 || !html) return [];
+
+    const titleMatch = html.match(/<div[^>]+class=["'][^"']*snap-result-summary[^"']*["'][^>]*>\s*<h2[^>]*>([^<]+)<\/h2>/i);
+    const title = titleMatch?.[1]?.trim().slice(0, 60);
+    const out: ResolvedMediaCandidate[] = [];
+    const seen = new Set<string>();
+
+    const pushCandidate = async (raw: string | undefined, isVideo: boolean) => {
+      if (!raw) return;
+      const clean = decodeHtmlAndJsonUrl(raw);
+      if (!clean || !clean.startsWith('https://') || seen.has(clean) || isBlockedAdOrWrapperUrl(clean)) return;
+      try {
+        await assertSafePublicHttpsUrl(clean);
+      } catch {
+        return;
+      }
+      seen.add(clean);
+      out.push({ mediaUrl: clean, isVideo, title });
+    };
+
+    // 1. Direct progressive MP4 URL (video + audio directly from Meta CDN)
+    for (const m of html.matchAll(/data-playback-url=["'](https:\/\/[^"']+)["']/gi)) {
+      await pushCandidate(m[1], true);
+    }
+
+    // 2. Proxied download buttons (handles cases where direct Meta CDN blocks server IP)
+    for (const m of html.matchAll(/<a[^>]+href=["'](https:\/\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
+      const href = (m[1] || '').trim();
+      const label = (m[2] || '').replace(/<[^>]+>/g, '').trim();
+      if (/MP3|Audio/i.test(label)) continue;
+      if (!/download-media/i.test(m[0]) && !/snapinsta-download/i.test(href)) continue;
+      const isImg = isImageExtensionUrl(href) || /Photo|Image|JPG/i.test(label);
+      if (isImg && !allowImageFallback) continue;
+      await pushCandidate(href, !isImg);
+    }
+
+    // 3. Decoded base64 image URLs for photo posts when allowed
+    if (allowImageFallback) {
+      for (const m of html.matchAll(/https:\/\/instacdn\.beubagah\.com\/\?u=([A-Za-z0-9_-]+)/gi)) {
+        try {
+          const decoded = Buffer.from(m[1], 'base64url').toString('utf8');
+          if (decoded.startsWith('https://')) {
+            await pushCandidate(decoded, false);
+          }
+        } catch {
+          // Ignore invalid base64 payload
+        }
+      }
+    }
+
+    return out;
+  } catch (err) {
+    if (externalSignal?.aborted) throw err;
+    return [];
+  }
 }
 
 let ytDlpAvailableCache: boolean | null = null;
@@ -1637,9 +1982,13 @@ function extractInstagramMediaFromHtml(
     out.push(cand);
   };
 
-  // 1. Parse DASH manifests (<AdaptationSet> aware + <Representation> fallback)
-  let dashVideo: string | undefined;
-  let dashAudio: string | undefined;
+  // 1. Parse DASH manifests (<AdaptationSet> aware + <Representation> fallback) preferring highest HD quality
+  const parseRepMetric = (attrs: string, name: string): number => {
+    const m = attrs.match(new RegExp(`${name}=["'](\\d+)["']`, 'i'));
+    return m ? Number(m[1]) || 0 : 0;
+  };
+  const dashVideoReps: Array<{ url: string; width: number; bandwidth: number }> = [];
+  const dashAudioReps: Array<{ url: string; bandwidth: number }> = [];
   const adaptationSets = Array.from(
     decodedDoc.matchAll(/<AdaptationSet([^>]*)>([\s\S]*?)<\/AdaptationSet>/gi)
   );
@@ -1666,17 +2015,17 @@ function extractInstagramMediaFromHtml(
         (setIsVideo ||
           /mimeType=["']video\//i.test(repAttrs) ||
           /codecs=["'](?:avc|hvc|hev|vp0?9|av01)/i.test(repAttrs));
-      if (!dashVideo && isVideo) {
-        dashVideo = base;
-      } else if (!dashAudio && isAudio) {
-        dashAudio = base;
+      const bw = parseRepMetric(repAttrs, 'bandwidth');
+      const w = parseRepMetric(repAttrs, 'width');
+      if (isVideo) {
+        dashVideoReps.push({ url: base, width: w, bandwidth: bw });
+      } else if (isAudio) {
+        dashAudioReps.push({ url: base, bandwidth: bw });
       }
-      if (dashVideo && dashAudio) break;
     }
-    if (dashVideo && dashAudio) break;
   }
 
-  if (!dashVideo || !dashAudio) {
+  if (dashVideoReps.length === 0 || dashAudioReps.length === 0) {
     const repMatches = decodedDoc.matchAll(
       /<Representation([^>]*)>[\s\S]*?<BaseURL>(https:[^<]+)<\/BaseURL>/gi
     );
@@ -1684,18 +2033,32 @@ function extractInstagramMediaFromHtml(
       const attrs = m[1] || '';
       const base = (m[2] || '').trim();
       if (!base) continue;
+      const bw = parseRepMetric(attrs, 'bandwidth');
+      const w = parseRepMetric(attrs, 'width');
       const isAudioRep =
         /mimeType=["']audio\//i.test(attrs) ||
         /codecs=["']mp4a/i.test(attrs) ||
         /audioSamplingRate=/i.test(attrs);
-      if (!dashVideo && /mimeType=["']video\//i.test(attrs)) {
-        dashVideo = base;
-      } else if (!dashAudio && isAudioRep) {
-        dashAudio = base;
+      if (!isAudioRep && /mimeType=["']video\//i.test(attrs)) {
+        dashVideoReps.push({ url: base, width: w, bandwidth: bw });
+      } else if (isAudioRep) {
+        dashAudioReps.push({ url: base, bandwidth: bw });
       }
-      if (dashVideo && dashAudio) break;
     }
   }
+
+  // Prefer crisp 720p-1080p HD (highest width <= 1280, then highest bandwidth) over low-res 360p previews
+  dashVideoReps.sort((a, b) => {
+    const aCap = a.width > 0 && a.width <= 1280 ? 1 : 0;
+    const bCap = b.width > 0 && b.width <= 1280 ? 1 : 0;
+    if (aCap !== bCap) return bCap - aCap;
+    if (a.width !== b.width) return b.width - a.width;
+    return b.bandwidth - a.bandwidth;
+  });
+  dashAudioReps.sort((a, b) => b.bandwidth - a.bandwidth);
+
+  const dashVideo = dashVideoReps[0]?.url;
+  const dashAudio = dashAudioReps[0]?.url;
 
   // Prefer DASH paired video+audio before plain video_url when video_url might omit audio
   if (dashVideo && dashAudio) {
@@ -1703,8 +2066,8 @@ function extractInstagramMediaFromHtml(
   }
 
   const videoPatterns = [
-    /"video_url":"(https:[^"]+)"/g,
     /"playable_url_quality_hd":"(https:[^"]+)"/g,
+    /"video_url":"(https:[^"]+)"/g,
     /"playable_url":"(https:[^"]+)"/g,
     /"video_versions":\[\{[^}]*"url":"(https:[^"]+)"/g,
     /"contentUrl":"(https:[^"]+\.mp4[^"]*)"/g,
@@ -1795,7 +2158,7 @@ async function resolveViaInstagramMirror(
       const loc = res.headers.get('location');
       if (loc) {
         const resolved = new URL(loc, target).toString();
-        if (isInstagramWebPageUrl(resolved)) return [];
+        if (isInstagramWebPageUrl(resolved) || isBlockedAdOrWrapperUrl(resolved)) return [];
         await assertSafePublicHttpsUrl(resolved);
         if (isReel && isImageExtensionUrl(resolved)) return [];
         const looksLikeVideo =
@@ -1816,7 +2179,7 @@ async function resolveViaInstagramMirror(
 
     const html = await res.text();
     const extractedList = extractInstagramMediaFromHtml(html, !isReel, `https://${mirrorHost}`).filter(
-      (c) => !isInstagramWebPageUrl(c.mediaUrl)
+      (c) => !isInstagramWebPageUrl(c.mediaUrl) && !isBlockedAdOrWrapperUrl(c.mediaUrl)
     );
     const out: ResolvedMediaCandidate[] = [];
     for (const extracted of extractedList) {
@@ -1835,7 +2198,7 @@ async function resolveViaInstagramMirror(
         }
         if (redir) {
           const absRedir = new URL(redir, extracted.mediaUrl).toString();
-          if (isInstagramWebPageUrl(absRedir)) continue;
+          if (isInstagramWebPageUrl(absRedir) || isBlockedAdOrWrapperUrl(absRedir)) continue;
           await assertSafePublicHttpsUrl(absRedir);
           out.push({ mediaUrl: absRedir, isVideo: !isImageExtensionUrl(absRedir) });
           continue;
@@ -1858,7 +2221,7 @@ async function resolveAndDownloadInstagramFast(
   kindPath: 'reel' | 'p',
   isReel: boolean,
   requireVideo: boolean,
-  tryDownloadCandidate: (cand: ResolvedMediaCandidate) => Promise<DownloadedMedia | null>,
+  tryDownloadCandidate: (cand: ResolvedMediaCandidate, candSignal?: AbortSignal) => Promise<DownloadedMedia | null>,
   externalSignal?: AbortSignal
 ): Promise<{
   hit: DownloadedMedia | null;
@@ -1868,7 +2231,7 @@ async function resolveAndDownloadInstagramFast(
   loginBlocked: boolean;
 }> {
   let brokenEmbed = false;
-  let copyrightMutedAudio = false;
+  const copyrightMutedAudio = false;
   let loginBlocked = false;
 
   const inspectIgHtml = (html: string, status: number) => {
@@ -1883,16 +2246,11 @@ async function resolveAndDownloadInstagramFast(
     ) {
       loginBlocked = true;
     }
-    if (
-      /"has_audio"\s*:\s*false|"should_mute_audio"\s*:\s*true|audio unavailable|video has no sound|direitos autorais/i.test(
-        html
-      )
-    ) {
-      copyrightMutedAudio = true;
-    }
   };
 
   const resolvers: Array<Promise<ResolvedMediaCandidate[]>> = [
+    resolveViaSnapInstaIm(targetUrl, !isReel, externalSignal).catch(() => []),
+    resolveViaSnapSaveApp(targetUrl, !isReel, externalSignal).catch(() => []),
     resolveViaCobalt(targetUrl, externalSignal)
       .then((c) => (c ? [c] : []))
       .catch(() => []),
@@ -1945,7 +2303,7 @@ async function resolveAndDownloadInstagramFallbacks(
   kindPath: 'reel' | 'p',
   isReel: boolean,
   requireVideo: boolean,
-  tryDownloadCandidate: (cand: ResolvedMediaCandidate) => Promise<DownloadedMedia | null>,
+  tryDownloadCandidate: (cand: ResolvedMediaCandidate, candSignal?: AbortSignal) => Promise<DownloadedMedia | null>,
   externalSignal?: AbortSignal
 ): Promise<{
   hit: DownloadedMedia | null;
@@ -2072,9 +2430,6 @@ async function resolveAndDownloadInstagramFallbacks(
         externalSignal
       );
       if (status === 401 || status === 403 || status === 429) loginBlocked = true;
-      if (/"has_audio"\s*:\s*false|"should_mute_audio"\s*:\s*true/i.test(html)) {
-        copyrightMutedAudio = true;
-      }
       return extractInstagramMediaFromHtml(html, !isReel);
     })().catch(() => []),
     (async () => {
@@ -2090,9 +2445,6 @@ async function resolveAndDownloadInstagramFallbacks(
       );
       if (status === 401 || status === 403 || status === 429 || /accounts\/login/i.test(html)) {
         loginBlocked = true;
-      }
-      if (/"has_audio"\s*:\s*false|"should_mute_audio"\s*:\s*true/i.test(html)) {
-        copyrightMutedAudio = true;
       }
       return extractInstagramMediaFromHtml(html, !isReel);
     })().catch(() => []),
@@ -2212,9 +2564,11 @@ export async function downloadSocialMedia(
 
   const tryDownloadCandidate = async (
     candidate: ResolvedMediaCandidate,
-    candPlatform: SupportedPlatform
+    candPlatform: SupportedPlatform,
+    candSignal?: AbortSignal
   ): Promise<DownloadedMedia | null> => {
-    throwIfAborted(externalSignal);
+    const activeSignal = candSignal || externalSignal;
+    throwIfAborted(activeSignal);
     let saved: { filePath: string; contentType: string } | null = null;
     let savedAudio: { filePath: string; contentType: string } | null = null;
     try {
@@ -2225,7 +2579,7 @@ export async function downloadSocialMedia(
           maxBytes,
           candPlatform,
           candidate.cookieFilePath,
-          externalSignal
+          activeSignal
         ),
         candidate.audioUrl
           ? streamMediaToFile(
@@ -2234,14 +2588,14 @@ export async function downloadSocialMedia(
               Math.min(maxBytes, 8 * 1024 * 1024),
               candPlatform,
               undefined,
-              externalSignal
+              activeSignal
             ).catch(() => null)
           : Promise.resolve(null),
       ]);
       saved = vidRes;
       savedAudio = audRes;
 
-      const verified = await verifyDownloadedMediaWithFfprobe(saved.filePath, externalSignal);
+      const verified = await verifyDownloadedMediaWithFfprobe(saved.filePath, activeSignal);
       if (!verified.playable) {
         safeUnlink(saved.filePath);
         safeUnlink(savedAudio?.filePath);
@@ -2432,7 +2786,7 @@ export async function downloadSocialMedia(
           kindPath,
           mustBeVideo,
           mustBeVideo,
-          (cand) => tryDownloadCandidate(cand, 'instagram'),
+          (cand, candSignal) => tryDownloadCandidate(cand, 'instagram', candSignal),
           externalSignal
         );
         brokenEmbedDetected = fastResult.brokenEmbed;
@@ -2446,7 +2800,7 @@ export async function downloadSocialMedia(
           kindPath,
           mustBeVideo,
           mustBeVideo,
-          (cand) => tryDownloadCandidate(cand, 'instagram'),
+          (cand, candSignal) => tryDownloadCandidate(cand, 'instagram', candSignal),
           externalSignal
         );
         if (fallbackResult.sawImageOnly) sawImageOnly = true;
@@ -2454,11 +2808,20 @@ export async function downloadSocialMedia(
         if (fallbackResult.loginBlocked) loginBlocked = true;
         if (fallbackResult.hit) return fallbackResult.hit;
       } else {
-        const cobalt = await resolveViaCobalt(canonicalIgUrl, externalSignal).catch(() => null);
-        if (cobalt) {
-          const cobaltHit = await tryDownloadCandidate(cobalt, 'instagram');
-          if (cobaltHit) return cobaltHit;
-        }
+        const webIgRace = await raceResolversAndDownload(
+          [
+            resolveViaSnapInstaIm(canonicalIgUrl, !mustBeVideo, externalSignal).catch(() => []),
+            resolveViaSnapSaveApp(canonicalIgUrl, !mustBeVideo, externalSignal).catch(() => []),
+            resolveViaCobalt(canonicalIgUrl, externalSignal)
+              .then((c) => (c ? [c] : []))
+              .catch(() => []),
+          ],
+          'instagram',
+          mustBeVideo,
+          (cand, candSignal) => tryDownloadCandidate(cand, 'instagram', candSignal),
+          externalSignal
+        );
+        if (webIgRace.hit) return webIgRace.hit;
       }
     } catch (err) {
       if (externalSignal?.aborted) throw err;
@@ -2536,8 +2899,9 @@ export async function downloadSocialMedia(
     }
   }
 
-  // 4b. Try Cobalt + OpenGraph/HTML video/image tags in parallel
+  // 4b. Try Cobalt, SnapSave & OpenGraph/HTML video/image tags in parallel
   const webResolvers: Array<Promise<ResolvedMediaCandidate[]>> = [
+    resolveViaSnapSaveApp(url, !requireVideo, externalSignal).catch(() => []),
     resolveViaCobalt(url, externalSignal)
       .then((c) => (c ? [c] : []))
       .catch(() => []),
@@ -2557,7 +2921,7 @@ export async function downloadSocialMedia(
     webResolvers,
     'web',
     requireVideo,
-    (cand) => tryDownloadCandidate(cand, 'web'),
+    (cand, candSignal) => tryDownloadCandidate(cand, 'web', candSignal),
     externalSignal
   );
   if (webRace.hit) return webRace.hit;

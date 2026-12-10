@@ -67,6 +67,33 @@ function isValidOggOpusBuffer(buf: Buffer | null | undefined): buf is Buffer {
   );
 }
 
+async function verifyExtractedOggHasSound(oggPath: string, signal?: AbortSignal): Promise<boolean> {
+  throwIfAborted(signal);
+  try {
+    const { stderr } = await execFileAsync(
+      'ffmpeg',
+      ['-hide_banner', '-nostats', '-i', oggPath, '-af', 'volumedetect', '-f', 'null', '-'],
+      { timeout: 6000, signal }
+    );
+    const samplesMatch = stderr.match(/n_samples:\s*(\d+)/i);
+    if (samplesMatch && Number(samplesMatch[1]) <= 0) {
+      return false;
+    }
+    const maxVolMatch = stderr.match(/max_volume:\s*(-inf|[-+]?\d+(?:\.\d+)?)\s*dB/i);
+    if (maxVolMatch) {
+      if (maxVolMatch[1].toLowerCase() === '-inf') return false;
+      const maxDb = Number(maxVolMatch[1]);
+      if (Number.isFinite(maxDb) && maxDb <= -75) {
+        return false;
+      }
+    }
+    return true;
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    return true;
+  }
+}
+
 function throwIfAborted(signal?: AbortSignal): void {
   if (!signal?.aborted) return;
   const reason = signal.reason;
@@ -902,6 +929,11 @@ export async function buildSticker(opts: StickerBuildOptions): Promise<StickerBu
 
         if (opts.withAudio && !isValidOggOpusBuffer(audioBuffer)) {
           throw new Error('Proteção de áudio: não foi possível extrair o áudio do vídeo.');
+        }
+        if (opts.withAudio && !(await verifyExtractedOggHasSound(outOggPath, signal))) {
+          throw new Error(
+            'Proteção de áudio (vídeo mudo): a trilha de áudio deste vídeo está completamente sem som. Marque "Sem áudio" para gerar a figurinha.'
+          );
         }
 
         let rawWebp = firstPass.webp;
